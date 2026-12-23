@@ -139,14 +139,24 @@ pub fn Update.allow_unbounded<D, T, P>(move u: Update<D, T, P>) -> Update<D, T, 
 }
 
 /// Append `RETURNING` for all columns of `T` (compile-time gated to `D: SupportsReturning`).
+/// Table-qualifies columns when `FROM` tables are present so shared column names (such as `id`)
+/// are unambiguous in PostgreSQL and SQLite.
 pub fn Update.returning_all<D: SupportsReturning, T, P>(move u: Update<D, T, P>) -> Update<D, T, P> from {} {
     let out = move u
     if out.table_cols.is_empty() {
         out.returning = .All
     } else {
+        let qualify = !out.from_tables.is_empty()
+        let q = out.table.qualifier()
         let items: Vec<SelectItem<D>> = Vec.with_capacity<SelectItem<D>>(out.table_cols.len())
         for i in 0..out.table_cols.len() {
-            items.push(SelectItem { frag: SqlFragment.ident(out.table_cols[i]), alias: .None })
+            let frag = SqlFragment.empty()
+            if qualify {
+                frag.push_qualified_ident(q, out.table_cols[i])
+            } else {
+                frag.push_ident(out.table_cols[i])
+            }
+            items.push(SelectItem { frag: move frag, alias: .None })
         }
         out.returning = .Cols(move items)
     }
