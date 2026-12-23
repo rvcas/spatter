@@ -145,7 +145,7 @@ pub struct Customer {
 let c = Customer.cols()
 
 // Batch upsert with ON DUPLICATE KEY UPDATE (`VALUES(...)`)
-let n = spatter.insert(Customer.table())
+let n = Customer.insert()
     .values_many([
         .{ email: "ada@shop.dev" },
         .{ email: "grace@shop.dev", note: .Some("vip"), credits: .Some(50) },
@@ -154,13 +154,13 @@ let n = spatter.insert(Customer.table())
     .exec()?
 
 // INSERT IGNORE INTO
-let ignored = spatter.insert(Customer.table())
+let ignored = Customer.insert()
     .ignore()
     .values(.{ email: "ada@shop.dev" })
     .exec()?
 
 // Typed UPDATE patch with backticks and `?` placeholders
-let changed = spatter.update(Customer.table())
+let changed = Customer.update()
     .set(.{ note: .Clear, credits: .Set(25) })
     .filter(c.id.eq(1))
     .exec()?
@@ -186,19 +186,19 @@ pub struct Note {
 let n = Note.cols()
 
 // INSERT with `.{ ... }` + ON CONFLICT DO UPDATE + RETURNING (SQLite 3.35+)
-let saved = spatter.insert(Note.table())
+let saved = Note.insert()
     .values(.{ slug: "hello-sqlite", body: .Some("fast") })
     .on_conflict_do_update(["slug"], [spatter.set_excluded(n.body)])
     .returning_one()?
 
 // INSERT OR REPLACE INTO
-let replaced = spatter.insert(Note.table())
+let replaced = Note.insert()
     .or_replace()
     .values(.{ slug: "hello-sqlite", body: .Some("updated") })
     .returning_one()?
 
 // Typed UPDATE patch + RETURNING
-let updated = spatter.update(Note.table())
+let updated = Note.update()
     .set(.{ body: .Clear, pinned: .Set(true) })
     .filter(n.id.eq(saved.id))
     .returning_one()?
@@ -273,7 +273,7 @@ Adding another dialect only requires defining a zero-sized marker struct impleme
 
 ```sh
 blood check
-blood lint
+blood lint src/
 blood test
 ```
 
