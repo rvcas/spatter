@@ -1,0 +1,69 @@
+---
+title: Spatter
+description: Typed SQL query builder and schema toolkit for Blood.
+---
+
+Spatter is a Drizzle-like SQL query builder for [Blood](https://blood-lang.org), built on top of Blood's `sql` service interface.
+
+Define your schema once with a dialect derive (`spatter.pg.Table`, `spatter.mysql.Table`, or `spatter.sqlite.Table`). From there, every query is written in one dialect-generic API — with compile-time column types, `.{ ... }` inserts and patches, typed custom projections, and capability-gated SQL clauses.
+
+```blood
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "users", schema: "app")
+pub struct User {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(unique: true, col_type: "varchar(255)")
+    pub email: str,
+    pub bio: Option<str>,
+    @spatter.pg.Table(default_sql: "0")
+    pub views: i64,
+}
+
+let u = User.cols()
+
+let created = User.insert()
+    .values(.{ email: "ada@acme.com" })
+    .returning_one()?
+
+let active = User.select()
+    .filter(u.views.gte(10).and(u.email.ilike("%@acme.com")))
+    .order(u.views.desc_nulls_last())
+    .first()?
+```
+
+## Supported databases
+
+Spatter ships with three first-class dialects sharing the same query core:
+
+<CardGrid>
+  <Card title="PostgreSQL" icon="ph:database" href="/databases/postgresql/">
+    <code>$1, $2</code> placeholders, schemas, <code>RETURNING</code>, <code>ON CONFLICT</code>, <code>DISTINCT ON</code>, <code>ILIKE</code>, <code>JSONB</code>, regex, and row locking.
+  </Card>
+  <Card title="MySQL" icon="ph:database" href="/databases/mysql/">
+    Backtick quoting, <code>?</code> placeholders, <code>INSERT IGNORE</code>, <code>ON DUPLICATE KEY UPDATE</code>, InnoDB foreign keys, and <code>FOR UPDATE</code>.
+  </Card>
+  <Card title="SQLite" icon="ph:database" href="/databases/sqlite/">
+    SQLite 3.35+ <code>STRICT</code>, <code>WITHOUT ROWID</code>, <code>AUTOINCREMENT</code>, <code>RETURNING</code>, <code>ON CONFLICT</code>, and <code>INSERT OR IGNORE/REPLACE</code>.
+  </Card>
+  <Card title="Capability Matrix" icon="ph:table" href="/databases/capabilities/">
+    Full compile-time feature comparison across PostgreSQL, MySQL, and SQLite.
+  </Card>
+</CardGrid>
+
+## Start here
+
+<CardGrid>
+  <Card title="Installation" icon="ph:download-simple" href="/getting-started/installation/">
+    Add Spatter and a Blood SQL driver to your project.
+  </Card>
+  <Card title="Quickstart" icon="ph:rocket-launch" href="/getting-started/quickstart/">
+    Define a table, run CRUD queries, and test against in-memory SQLite.
+  </Card>
+  <Card title="Typed Projections" icon="ph:columns" href="/queries/projections/">
+    Shape custom query results with <code>@derive(spatter.Projection)</code> and <code>.{"{ ... }"}</code>.
+  </Card>
+  <Card title="Fluent Operators" icon="ph:funnel" href="/queries/operators/">
+    Compose predicates, aggregates, ordering, and subqueries on typed columns.
+  </Card>
+</CardGrid>
