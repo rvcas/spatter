@@ -9,6 +9,18 @@ The `spatter.sqlite` module targets SQLite 3.35+ and pairs directly with Blood's
 - **Placeholders:** `?`
 - **Parameter limit:** 32,766 bind parameters per statement
 
+## Connecting
+
+Pair `spatter.sqlite` with Blood's embedded `sql.sqlite` driver (`blood pkg add sql.sqlite --caps Clock,Fs,Stdio`):
+
+```blood
+provide { sql.sqlite.Open("app.db", .{ readers: 4, busy_ms: 5_000 }) } {
+    let notes = Note.select().all()?
+}
+```
+
+For zero-filesystem tests, swap `sql.sqlite.Open` for `sql.sqlite.Memory` or `sql.sqlite.MemoryWith`. See [Connecting to a Database](/getting-started/connecting/) for details.
+
 ## Table definition
 
 ```blood

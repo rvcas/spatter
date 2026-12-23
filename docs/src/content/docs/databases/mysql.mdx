@@ -9,6 +9,10 @@ The `spatter.mysql` module provides the `spatter.mysql.Mysql` dialect marker, `@
 - **Placeholders:** `?`
 - **Empty-row insert:** `INSERT INTO `table` () VALUES ()`
 
+## Connecting
+
+Blood does not ship a first-party `sql.mysql` driver yet. Use `spatter.mysql` either through a custom `layer ...: sql.Db` returning `sql.Dialect.Mysql`, or by calling `.to_sql()?` to pass `built.sql` and `built.params` to your client (and `sql.Recorder(sql.Dialect.Mysql)` in unit tests). See [Connecting to a Database](/getting-started/connecting/) for examples.
+
 ## Table definition
 
 ```blood

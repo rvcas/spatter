@@ -40,6 +40,7 @@ const nimbusConfig = defineNimbusConfig({
         label: "Get Started",
         items: [
           "getting-started/installation",
+          "getting-started/connecting",
           "getting-started/quickstart",
         ],
       },

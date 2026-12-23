@@ -9,6 +9,21 @@ The `spatter.pg` module provides the `spatter.pg.Pg` dialect marker, `@derive(sp
 - **Placeholders:** positional `$1, $2, ...` (with automatic rebasing across subqueries, CTEs, and raw `sql"..."` fragments)
 - **Parameter limit:** 65,535 bind parameters per statement
 
+## Connecting
+
+Pair `spatter.pg` with Blood's `sql.pg` driver (`blood pkg add sql.pg --caps Clock,Fs,Net,Random`):
+
+```blood
+let pool = sql.pg.Pool.open_url("postgres://postgres:secret@127.0.0.1:5432/app")?
+defer pool.close()
+
+provide { sql.pg.Pooled(pool) } {
+    let users = User.select().all()?
+}
+```
+
+See [Connecting to a Database](/getting-started/connecting/) for custom `PoolConfig` sizing, PgBouncer settings, and migrations.
+
 ## Table definition
 
 ```blood
