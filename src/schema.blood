@@ -67,6 +67,9 @@ pub struct SchemaColumn {
     pub unique: bool = false,
     pub default_sql: Option<str> = .None,
     pub generated_identity: bool = false,
+    pub auto_increment: bool = false,
+    pub unsigned: bool = false,
+    pub on_update_sql: Option<str> = .None,
     pub references: Option<ForeignKey> = .None,
     pub check_sql: Option<str> = .None,
 }
@@ -114,6 +117,9 @@ pub struct SchemaTable {
     pub unique_constraints: Vec<UniqueConstraint> = [],
     pub check_constraints: Vec<CheckConstraint> = [],
     pub indexes: Vec<IndexDef> = [],
+    pub engine: Option<str> = .None,
+    pub charset: Option<str> = .None,
+    pub collation: Option<str> = .None,
 }
 
 /// Parse a `"table.column"` or `"schema.table.column"` reference string into a `ForeignKey`.

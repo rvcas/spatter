@@ -14,6 +14,7 @@ impl spatter.Dialect for MockMysql {
     fn placeholder(_index: u64) -> str { "?" }
     fn supports_set_default() -> bool { true }
     fn supports_default_values() -> bool { false }
+    fn default_values_sql() -> str { " () VALUES ()" }
     fn max_bind_params() -> u64 { 65_535 }
 }
 

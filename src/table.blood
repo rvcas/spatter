@@ -311,6 +311,16 @@ pub fn set_excluded<D, T>(col: Column<D, T>) -> Assignment<D> from {} {
     Assignment { col: col.name.clone(), value: .Expr(move f), err }
 }
 
+/// Create a column assignment setting `col` to ``VALUES(`col`)`` (for MySQL `ON DUPLICATE KEY UPDATE`).
+pub fn set_values<D: SupportsOnDuplicateKey, T>(col: Column<D, T>) -> Assignment<D> from {} {
+    let f = SqlFragment.empty()
+    f.push_lit("VALUES(")
+    f.push_ident(col.name)
+    f.push_lit(")")
+    let err: Option<sql.Error> = if is_valid_ident(col.name) { .None } else { .Some(sql.Error.Usage) }
+    Assignment { col: col.name.clone(), value: .Expr(move f), err }
+}
+
 /// Construct an `Assignment<D>` inside `namespace spatter` (used by `spatter.internal.assign_val` and `set_expr`).
 priv fn make_assignment<D>(col: str, move value: AssignValue, err: Option<sql.Error>) -> Assignment<D> from {} {
     Assignment { col: col.clone(), value, err }

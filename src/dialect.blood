@@ -35,8 +35,12 @@ pub trait Dialect {
     /// Whether the dialect supports `SET col = DEFAULT` in `UPDATE` statements.
     fn supports_set_default() -> bool from {}
 
-    /// Whether the dialect supports `VALUES` default empty-row syntax (`DEFAULT VALUES`).
+    /// Whether the dialect supports empty-row default insertion (`DEFAULT VALUES` or `() VALUES ()`).
     fn supports_default_values() -> bool from {}
+
+    /// SQL clause appended after `INSERT INTO <table>` for an all-default row
+    /// (`" DEFAULT VALUES"` for PostgreSQL/SQLite; `" () VALUES ()"` for MySQL).
+    fn default_values_sql() -> str from {}
 
     /// Maximum bound parameters supported per statement on this dialect.
     fn max_bind_params() -> u64 from {}
@@ -58,6 +62,11 @@ pub trait SupportsOnConflict {
 /// (MySQL; not PostgreSQL or SQLite).
 pub trait SupportsOnDuplicateKey {
     fn on_duplicate_key_supported() -> bool from {}
+}
+
+/// Marker trait for dialects supporting `INSERT IGNORE INTO ...` (MySQL).
+pub trait SupportsInsertIgnore {
+    fn insert_ignore_supported() -> bool from {}
 }
 
 /// Marker trait for dialects supporting case-insensitive `ILIKE` / `NOT ILIKE`

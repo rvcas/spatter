@@ -21,6 +21,7 @@ impl spatter.Dialect for Pg {
     fn placeholder(index: u64) -> str { spatter.placeholder_dollar(index) }
     fn supports_set_default() -> bool { true }
     fn supports_default_values() -> bool { true }
+    fn default_values_sql() -> str { " DEFAULT VALUES" }
     fn max_bind_params() -> u64 { 32_767 }
 }
 

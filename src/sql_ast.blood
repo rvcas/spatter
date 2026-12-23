@@ -18,6 +18,8 @@ pub enum SqlPart {
     Param(sql.Val),
     /// An embedded `sql.Query` (e.g. from Blood's `sql"..."` tagged string escape hatch).
     RawQuery(sql.Query),
+    /// Dialect-specific empty-row default insertion clause (`DEFAULT VALUES` or `() VALUES ()`).
+    DefaultValues,
 }
 
 /// A composable dialect-neutral SQL fragment carrying optional deferred build errors.
@@ -133,6 +135,12 @@ pub fn SqlFragment.push_raw_query(mut f: SqlFragment, q: sql.Query) from {} {
     f.parts.push(SqlPart.RawQuery(q.clone()))
 }
 
+/// Append a dialect-specific empty-row default insertion marker (`DEFAULT VALUES` or `() VALUES ()`).
+pub fn SqlFragment.push_default_values(mut f: SqlFragment) from {} {
+    if f.err is .Some(_) { return }
+    f.parts.push(SqlPart.DefaultValues)
+}
+
 /// Append all parts (or propagate the first deferred error) from `other` into `f`.
 pub fn SqlFragment.push_fragment(mut f: SqlFragment, other: SqlFragment) from {} {
     if f.err is .Some(_) { return }
@@ -204,11 +212,13 @@ pub fn SqlWriter.fragment<D: Dialect>(mut w: SqlWriter, frag: SqlFragment) from 
             .Ident(name) => w.ident<D>(name)?,
             .Param(v) => w.param<D>(v.clone())?,
             .RawQuery(q) => {
-                // Build raw query using `?` placeholders via Sqlite/Mysql or rebuild into writer
-                // by rendering with `?` when no `?` collisions exist? Even safer: render with
-                // a dedicated rewrite or via sql.Query.build(D.sql_dialect()) when at param 1,
-                // or rebase $N placeholders cleanly!
                 write_raw_query<D>(mut w, q)?
+            },
+            .DefaultValues => {
+                if !D.supports_default_values() {
+                    fail sql.Error.Usage
+                }
+                w.lit(D.default_values_sql())
             },
         }
     }
@@ -336,6 +346,7 @@ pub fn SqlFragment.to_query(frag: SqlFragment) -> sql.Query from {} {
             .Ident(name) => b.push_ident(name),
             .Param(v) => b.push_val(v.clone()),
             .RawQuery(q) => b.push_query(q),
+            .DefaultValues => b.lit(" DEFAULT VALUES"),
         }
     }
     b.finish()

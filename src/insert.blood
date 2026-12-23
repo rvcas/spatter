@@ -60,6 +60,7 @@ pub struct Insert<D, T, N> {
     priv raw_rows: Vec<Vec<Assignment<D>>>,
     priv current_row: Vec<Assignment<D>>,
     priv default_values: bool,
+    priv ignore_errors: bool,
     priv conflict: ConflictClause<D>,
     priv returning: ReturningClause<D>,
     priv err: Option<sql.Error>,
@@ -74,10 +75,18 @@ pub fn insert<D, T, N, P>(table: Table<D, T, N, P>) -> Insert<D, T, N> from {} {
         raw_rows: [],
         current_row: [],
         default_values: false,
+        ignore_errors: false,
         conflict: .None,
         returning: .None,
         err: .None,
     }
+}
+
+/// Emit `INSERT IGNORE INTO ...` (compile-time gated to `D: SupportsInsertIgnore`, e.g. MySQL).
+pub fn Insert.ignore<D: SupportsInsertIgnore, T, N>(move ins: Insert<D, T, N>) -> Insert<D, T, N> from {} {
+    let out = move ins
+    out.ignore_errors = true
+    out
 }
 
 /// Insert one typed struct literal matching the table's insert model `N` (e.g. `.values(.{ email: "ada@acme.com" })`).
@@ -365,7 +374,8 @@ pub fn Insert.to_fragment<D, T, N>(ins: Insert<D, T, N>) -> SqlFragment from {} 
     if ins.err is .Some(e) {
         return SqlFragment.error(e)
     }
-    let f = SqlFragment.lit("INSERT INTO ")
+    let prefix = if ins.ignore_errors { "INSERT IGNORE INTO " } else { "INSERT INTO " }
+    let f = SqlFragment.lit(prefix)
     ins.table.write_to(mut f)
 
     let has_model = !ins.model_rows.is_empty()
@@ -378,7 +388,7 @@ pub fn Insert.to_fragment<D, T, N>(ins: Insert<D, T, N>) -> SqlFragment from {} 
         if has_model || has_raw {
             return SqlFragment.error(sql.Error.Usage)
         }
-        f.push_lit(" DEFAULT VALUES")
+        f.push_default_values()
     } else if has_model {
         let first = ins.model_rows[0]
         let total_cols = first.len()
@@ -403,7 +413,7 @@ pub fn Insert.to_fragment<D, T, N>(ins: Insert<D, T, N>) -> SqlFragment from {} 
         }
         if active_cols.is_empty() {
             if ins.model_rows.len() == 1 {
-                f.push_lit(" DEFAULT VALUES")
+                f.push_default_values()
             } else {
                 return SqlFragment.error(sql.Error.Usage)
             }
