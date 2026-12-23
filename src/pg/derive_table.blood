@@ -335,14 +335,14 @@ priv fn parse_field_meta(s: std.meta.Schema, f: std.meta.Field) -> PlannedField 
 priv struct PgUses {
     priv pg: std.meta.Def,
     priv column: std.meta.Def,
-    priv table_ref: std.meta.Def,
+    priv table: std.meta.Def,
     priv assignment: std.meta.Def,
     priv drop_options: std.meta.Def,
     priv spatter_table: std.meta.Def,
     priv derive_col: std.meta.Def,
     priv derive_col_alias: std.meta.Def,
-    priv derive_table_ref: std.meta.Def,
-    priv derive_table_ref_alias: std.meta.Def,
+    priv derive_table: std.meta.Def,
+    priv derive_table_alias: std.meta.Def,
     priv derive_drop_table_sql: std.meta.Def,
     priv assign_val: std.meta.Def,
     priv sql_row: std.meta.Def,
@@ -355,14 +355,14 @@ priv fn load_pg_uses(s: std.meta.Schema) -> PgUses fails { std.meta.Refused } {
     PgUses {
         pg: std.meta.declared_use(s, "spatter.pg.Pg")?,
         column: std.meta.declared_use(s, "spatter.Column")?,
-        table_ref: std.meta.declared_use(s, "spatter.TableRef")?,
+        table: std.meta.declared_use(s, "spatter.Table")?,
         assignment: std.meta.declared_use(s, "spatter.Assignment")?,
         drop_options: std.meta.declared_use(s, "spatter.DropOptions")?,
         spatter_table: std.meta.declared_use(s, "spatter.TableMeta")?,
         derive_col: std.meta.declared_use(s, "spatter.pg.internal.derive_col")?,
         derive_col_alias: std.meta.declared_use(s, "spatter.pg.internal.derive_col_alias")?,
-        derive_table_ref: std.meta.declared_use(s, "spatter.pg.internal.derive_table_ref")?,
-        derive_table_ref_alias: std.meta.declared_use(s, "spatter.pg.internal.derive_table_ref_alias")?,
+        derive_table: std.meta.declared_use(s, "spatter.pg.internal.derive_table")?,
+        derive_table_alias: std.meta.declared_use(s, "spatter.pg.internal.derive_table_alias")?,
         derive_drop_table_sql: std.meta.declared_use(s, "spatter.pg.internal.derive_drop_table_sql")?,
         assign_val: std.meta.declared_use(s, "spatter.internal.assign_val")?,
         sql_row: std.meta.declared_use(s, "sql.Row")?,
@@ -509,7 +509,7 @@ priv fn build_pg_table_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { s
     let target_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
     let opt_str_ty = std.meta.push_ty(mut b, .Named { def: u.option, args: [str_ty] })
     let vec_str_ty = std.meta.push_ty(mut b, .Named { def: u.vec, args: [str_ty] })
-    let table_ref_ty = std.meta.push_ty(mut b, .Named { def: u.table_ref, args: [pg_ty] })
+    let table_ty = std.meta.push_ty(mut b, .Named { def: u.table, args: [pg_ty, target_ty] })
     let assign_ty = std.meta.push_ty(mut b, .Named { def: u.assignment, args: [pg_ty] })
     let vec_assign_ty = std.meta.push_ty(mut b, .Named { def: u.vec, args: [assign_ty] })
     let pk_field_ty = planned[pk_idx].field.ty
@@ -556,14 +556,14 @@ priv fn build_pg_table_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { s
         decode_inits.push(std.meta.FieldInit { name: f.name.clone(), value: decoded })
     }
 
+    let col_names_body: std.meta.Expr = quote { [..$col_name_exprs] }
     let cols_body: std.meta.Expr = quote { $cols_struct_def { ..$cols_inits } }
     let as_alias_body: std.meta.Expr = quote { $cols_struct_def { ..$alias_inits } }
-    let table_body: std.meta.Expr = quote { $(u.derive_table_ref)($schema_opt_expr, $tname) }
-    let table_as_body: std.meta.Expr = quote { $(u.derive_table_ref_alias)($schema_opt_expr, $tname, $p0) }
+    let table_body: std.meta.Expr = quote { $(u.derive_table)::<$(target_ty)>($schema_opt_expr, $tname, $col_names_body) }
+    let table_as_body: std.meta.Expr = quote { $(u.derive_table_alias)::<$(target_ty)>($schema_opt_expr, $tname, $p0, $col_names_body) }
     let pk_body: std.meta.Expr = quote { $(u.derive_col)::<$(pk_field_ty)>($schema_opt_expr, $tname, $pk_col_name) }
     let tname_body = std.meta.str_lit(mut b, tname)
     let pkcol_body = std.meta.str_lit(mut b, pk_col_name)
-    let col_names_body: std.meta.Expr = quote { [..$col_name_exprs] }
     let create_ddl_body = std.meta.str_lit(mut b, ddl_sql)
     let drop_ddl_body: std.meta.Expr = quote { $(u.derive_drop_table_sql)($schema_opt_expr, $tname, $p0) }
     let to_values_body: std.meta.Expr = quote { [..$val_exprs] }
@@ -575,8 +575,8 @@ priv fn build_pg_table_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { s
     items.push(std.meta.Item.Struct { name: owner.concat(".Cols"), fields: struct_fields })
     items.push(meta_fn(owner.concat(".cols"), [], cols_struct_ty, cols_body))
     items.push(meta_fn(owner.concat(".as_alias"), [meta_param("alias", str_ty)], cols_struct_ty, as_alias_body))
-    items.push(meta_fn(owner.concat(".table"), [], table_ref_ty, table_body))
-    items.push(meta_fn(owner.concat(".table_as"), [meta_param("alias", str_ty)], table_ref_ty, table_as_body))
+    items.push(meta_fn(owner.concat(".table"), [], table_ty, table_body))
+    items.push(meta_fn(owner.concat(".table_as"), [meta_param("alias", str_ty)], table_ty, table_as_body))
     items.push(meta_fn(owner.concat(".pk"), [], pk_col_ty, pk_body))
     items.push(meta_fn(owner.concat(".table_name"), [], str_ty, tname_body))
     items.push(meta_fn(owner.concat(".schema_name"), [], opt_str_ty, schema_opt_expr))

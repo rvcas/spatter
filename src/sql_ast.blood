@@ -32,9 +32,10 @@ pub struct SqlFragment {
     priv err: Option<sql.Error>,
 }
 
-/// Rendered SQL string paired with its ordered bound parameter values.
+/// Rendered SQL string paired with its ordered bound parameter values and target dialect.
 @derive(Eq, Show)
 pub struct BuiltQuery {
+    pub dialect: sql.Dialect,
     pub sql: str,
     pub params: Vec<sql.Val>,
 }
@@ -314,10 +315,10 @@ priv fn rebase_dollar_placeholders(s: str, offset: u64) -> str from {} {
     out.to_str() ?? s.clone()
 }
 
-/// Finish writing and produce a `BuiltQuery`.
-pub fn SqlWriter.finish(move w: SqlWriter) -> BuiltQuery from {} {
+/// Finish writing and produce a `BuiltQuery` tagged with dialect `D`.
+pub fn SqlWriter.finish<D: Dialect>(move w: SqlWriter) -> BuiltQuery from {} {
     let SqlWriter { buf, params, next_param: _ } = move w
-    BuiltQuery { sql: move buf, params: move params }
+    BuiltQuery { dialect: D.sql_dialect(), sql: move buf, params: move params }
 }
 
 /// Convert a `SqlFragment` directly into a `sql.Query` (suitable for `sql.Batch`, `sql.Tx`,
@@ -340,9 +341,7 @@ pub fn SqlFragment.to_query(frag: SqlFragment) -> sql.Query from {} {
     b.finish()
 }
 
-/// Convert a `BuiltQuery` into a `sql.Query` with bound values attached.
-/// Note: `SqlFragment.to_query` preserves deferred identifier quoting across dialects, whereas
-/// `BuiltQuery.to_query` wraps already-rendered dialect SQL.
+/// Borrow/clone the rendered SQL string of `q`.
 pub fn BuiltQuery.sql_text(q: BuiltQuery) -> str from {} {
     q.sql.clone()
 }
@@ -350,4 +349,64 @@ pub fn BuiltQuery.sql_text(q: BuiltQuery) -> str from {} {
 /// Number of bound parameters in `q`.
 pub fn BuiltQuery.param_count(q: BuiltQuery) -> u64 from {} {
     q.params.len()
+}
+
+priv fn check_built_dialect(q: BuiltQuery) needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() != q.dialect {
+        fail sql.Error.Usage
+    }
+}
+
+/// Execute `q` and decode every returned row into `R` (ideal for custom `select_cols` DTOs).
+pub fn BuiltQuery.all<R: sql.Row>(q: BuiltQuery) -> Vec<R> needs { sql.Db } fails { sql.Error } {
+    check_built_dialect(q)?
+    sql.query_as<R>(q.sql, q.params.view_of())?
+}
+
+/// Execute `q` and decode exactly one row into `R`.
+pub fn BuiltQuery.one<R: sql.Row>(q: BuiltQuery) -> R needs { sql.Db } fails { sql.Error } {
+    check_built_dialect(q)?
+    sql.query_one<R>(q.sql, q.params.view_of())?
+}
+
+/// Execute `q` and decode at most one row into `Option<R>`.
+pub fn BuiltQuery.opt<R: sql.Row>(q: BuiltQuery) -> Option<R> needs { sql.Db } fails { sql.Error } {
+    check_built_dialect(q)?
+    sql.query_opt<R>(q.sql, q.params.view_of())?
+}
+
+/// Execute `q` and decode a single scalar cell into `R`.
+pub fn BuiltQuery.scalar<R: sql.FromVal>(q: BuiltQuery) -> R needs { sql.Db } fails { sql.Error } {
+    check_built_dialect(q)?
+    sql.scalar<R>(q.sql, q.params.view_of())?
+}
+
+/// Execute `q` and decode an optional single scalar cell into `Option<R>`.
+pub fn BuiltQuery.scalar_opt<R: sql.FromVal>(q: BuiltQuery) -> Option<R> needs { sql.Db } fails { sql.Error } {
+    check_built_dialect(q)?
+    sql.scalar_opt<R>(q.sql, q.params.view_of())?
+}
+
+/// Execute `q` as a DML statement and return the affected row count.
+pub fn BuiltQuery.exec(q: BuiltQuery) -> i64 needs { sql.Db } fails { sql.Error } {
+    check_built_dialect(q)?
+    sql.exec(q.sql, q.params.view_of())?
+}
+
+/// Execute a `RETURNING` statement and decode one row into `R`.
+pub fn BuiltQuery.returning_one<R: sql.Row>(q: BuiltQuery) -> R needs { sql.Db } fails { sql.Error } {
+    check_built_dialect(q)?
+    sql.returning_one<R>(q.sql, q.params.view_of())?
+}
+
+/// Execute a `RETURNING` statement and decode at most one row into `Option<R>`.
+pub fn BuiltQuery.returning_opt<R: sql.Row>(q: BuiltQuery) -> Option<R> needs { sql.Db } fails { sql.Error } {
+    check_built_dialect(q)?
+    sql.returning_opt<R>(q.sql, q.params.view_of())?
+}
+
+/// Execute a `RETURNING` statement and decode every returned row into `Vec<R>`.
+pub fn BuiltQuery.returning_rows<R: sql.Row>(q: BuiltQuery) -> Vec<R> needs { sql.Db } fails { sql.Error } {
+    check_built_dialect(q)?
+    sql.returning_all<R>(q.sql, q.params.view_of())?
 }

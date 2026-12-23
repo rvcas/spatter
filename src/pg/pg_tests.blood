@@ -47,14 +47,14 @@ test "derive(spatter.pg.Table) emits metadata, typed columns, aliases, and DDL" 
 
     assert User.drop_table_sql(spatter.DropOptions { if_exists: false, cascade: false }) == "DROP TABLE \"app\".\"users\""
 
-    // Typed column handles & alias handles
+    // Typed column handles & alias handles — notice zero `pg.` prefix in query building!
     let u = User.cols()
     assert u.id.col_name() == "id"
     assert u.name.col_name() == "display_name"
     assert User.pk().col_name() == "id"
 
     let alias_cols = User.as_alias("u2")
-    let q = spatter.pg.select_alias<User>("u2")
+    let q = spatter.select(User.table_as("u2"))
         .left_join(Org.table_as("o"), spatter.eq_col(alias_cols.org_id, Org.as_alias("o").id))
         .filter(alias_cols.email.ilike("%@blood-lang.org"))
         .to_sql()?
@@ -107,20 +107,20 @@ test "programmatic Drizzle-style PostgreSQL schema and index DDL builders" {
 }
 
 test "PostgreSQL-specific JSONB, regex, DISTINCT ON, NULLS ordering, and row locking" {
-    let t = spatter.pg.table_ref("docs")
+    let t = spatter.pg.table("docs")
     let id = spatter.pg.col<i64>("docs", "id")
     let tenant = spatter.pg.col<i64>("docs", "tenant_id")
     let body = spatter.pg.col<str>("docs", "body")
     let title = spatter.pg.col<str>("docs", "title")
 
-    let q = spatter.pg.select_cols<i64>(t, [
+    let q = spatter.select_cols(t, [
         id.select(),
-        spatter.pg.jsonb_field_text(body, "author").select_as("author_name"),
+        spatter.jsonb_field_text(body, "author").select_as("author_name"),
     ])
         .distinct_on([tenant.select()])
-        .filter(spatter.pg.jsonb_contains(body, "{\"published\":true}"))
-        .filter(spatter.pg.jsonb_has_key(body, "author"))
-        .filter(spatter.pg.regex_imatch(title, "^blood"))
+        .filter(spatter.jsonb_contains(body, "{\"published\":true}"))
+        .filter(spatter.jsonb_has_key(body, "author"))
+        .filter(spatter.regex_imatch(title, "^blood"))
         .order_by([
             spatter.asc_nulls_first(tenant),
             spatter.desc_nulls_last(id),

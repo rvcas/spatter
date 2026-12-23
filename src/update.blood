@@ -20,26 +20,11 @@ pub struct Update<D, T> {
     priv err: Option<sql.Error>,
 }
 
-/// Start an `UPDATE` targeting `T`'s table.
-pub fn update_table<D, T: TableMeta>() -> Update<D, T> from {} {
+/// Start an `UPDATE` targeting `table` (e.g. `spatter.update(User.table())`).
+pub fn update<D, T>(table: Table<D, T>) -> Update<D, T> from {} {
     Update {
-        table: TableRef.from_parts<D>(T.schema_name(), T.table_name(), .None),
-        table_cols: T.column_names(),
-        sets: [],
-        from_tables: [],
-        wheres: [],
-        unbounded: false,
-        has_default: false,
-        returning: .None,
-        err: .None,
-    }
-}
-
-/// Start an `UPDATE` targeting an explicit `TableRef<D>`.
-pub fn update_ref<D, T>(table: TableRef<D>) -> Update<D, T> from {} {
-    Update {
-        table: table.clone(),
-        table_cols: [],
+        table: table.to_ref(),
+        table_cols: table.columns.clone(),
         sets: [],
         from_tables: [],
         wheres: [],
@@ -105,9 +90,9 @@ pub fn Update.set_all<D, T>(move u: Update<D, T>, items: [Assignment<D>]) -> Upd
 }
 
 /// Append a `FROM <table>` source table (compile-time gated to `D: SupportsUpdateFrom`).
-pub fn Update.from<D: SupportsUpdateFrom, T>(move u: Update<D, T>, table: TableRef<D>) -> Update<D, T> from {} {
+pub fn Update.from<D: SupportsUpdateFrom, T, F>(move u: Update<D, T>, table: Table<D, F>) -> Update<D, T> from {} {
     let out = move u
-    out.from_tables.push(table.clone())
+    out.from_tables.push(table.to_ref())
     out
 }
 
@@ -216,7 +201,7 @@ pub fn Update.to_sql<D: Dialect, T>(u: Update<D, T>) -> BuiltQuery from {} fails
     let frag = u.to_fragment()
     let w = SqlWriter.new()
     w.fragment<D>(frag)?
-    w.finish()
+    w.finish<D>()
 }
 
 /// Convert `u` into a Blood `sql.Query`.

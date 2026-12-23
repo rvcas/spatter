@@ -364,6 +364,47 @@ pub fn not_ilike<D: SupportsIlike>(col: Column<D, str>, pattern: str) -> Expr<D,
     col_val_op(col, " NOT ILIKE ", pattern)
 }
 
+/// JSONB containment operator: `"t"."col" @> $json::jsonb` (compile-time gated to `D: SupportsJsonb`).
+pub fn jsonb_contains<D: SupportsJsonb>(col: Column<D, str>, json_str: str) -> Expr<D, bool> from {} {
+    let f = SqlFragment.empty()
+    col.write_qualified(mut f)
+    f.push_lit(" @> ")
+    f.push_to_val(json_str)
+    f.push_lit("::jsonb")
+    Expr { frag: move f }
+}
+
+/// JSONB key existence check: `jsonb_exists("t"."col", $key)` (compile-time gated to `D: SupportsJsonb`).
+/// Uses the function form so `?` never collides with placeholder scanners.
+pub fn jsonb_has_key<D: SupportsJsonb>(col: Column<D, str>, key: str) -> Expr<D, bool> from {} {
+    let f = SqlFragment.lit("jsonb_exists(")
+    col.write_qualified(mut f)
+    f.push_lit(", ")
+    f.push_to_val(key)
+    f.push_lit(")")
+    Expr { frag: move f }
+}
+
+/// JSONB field text extraction: `("t"."col" ->> $key)` (compile-time gated to `D: SupportsJsonb`).
+pub fn jsonb_field_text<D: SupportsJsonb>(col: Column<D, str>, key: str) -> Expr<D, str> from {} {
+    let f = SqlFragment.lit("(")
+    col.write_qualified(mut f)
+    f.push_lit(" ->> ")
+    f.push_to_val(key)
+    f.push_lit(")")
+    Expr { frag: move f }
+}
+
+/// POSIX regex match: `"t"."col" ~ $pattern` (compile-time gated to `D: SupportsRegex`).
+pub fn regex_match<D: SupportsRegex>(col: Column<D, str>, pattern: str) -> Expr<D, bool> from {} {
+    col_val_op(col, " ~ ", pattern)
+}
+
+/// Case-insensitive POSIX regex match: `"t"."col" ~* $pattern` (compile-time gated to `D: SupportsRegex`).
+pub fn regex_imatch<D: SupportsRegex>(col: Column<D, str>, pattern: str) -> Expr<D, bool> from {} {
+    col_val_op(col, " ~* ", pattern)
+}
+
 // ---------------------------------------------------------------------------
 // Boolean combinators
 // ---------------------------------------------------------------------------

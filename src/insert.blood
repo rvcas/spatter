@@ -62,25 +62,11 @@ pub struct Insert<D, T> {
     priv err: Option<sql.Error>,
 }
 
-/// Start an `INSERT INTO` targeting `T`'s table.
-pub fn insert_into<D, T: TableMeta>() -> Insert<D, T> from {} {
+/// Start an `INSERT INTO` targeting `table` (e.g. `spatter.insert(User.table())`).
+pub fn insert<D, T>(table: Table<D, T>) -> Insert<D, T> from {} {
     Insert {
-        table: TableRef.from_parts<D>(T.schema_name(), T.table_name(), .None),
-        table_cols: T.column_names(),
-        rows: [],
-        current_row: [],
-        default_values: false,
-        conflict: .None,
-        returning: .None,
-        err: .None,
-    }
-}
-
-/// Start an `INSERT INTO` targeting an explicit `TableRef<D>` (for programmatic schemas).
-pub fn insert_table<D, T>(table: TableRef<D>) -> Insert<D, T> from {} {
-    Insert {
-        table: table.clone(),
-        table_cols: [],
+        table: table.to_ref(),
+        table_cols: table.columns.clone(),
         rows: [],
         current_row: [],
         default_values: false,
@@ -473,7 +459,7 @@ pub fn Insert.to_sql<D: Dialect, T>(ins: Insert<D, T>) -> BuiltQuery from {} fai
     let frag = ins.to_fragment()
     let w = SqlWriter.new()
     w.fragment<D>(frag)?
-    w.finish()
+    w.finish<D>()
 }
 
 /// Convert `ins` into a Blood `sql.Query`.

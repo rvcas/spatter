@@ -66,23 +66,25 @@ pub fn spatter.pg.internal.derive_col_alias<T>(
     spatter.Column.from_parts<Pg, T>(schema, table, .Some(alias.clone()), col_name)
 }
 
-/// Internal helper referenced by `@derive(spatter.pg.Table)` to build `TableRef<Pg>`.
+/// Internal helper referenced by `@derive(spatter.pg.Table)` to build `spatter.Table<Pg, T>`.
 @inline
-pub fn spatter.pg.internal.derive_table_ref(
+pub fn spatter.pg.internal.derive_table<T>(
     schema: Option<str>,
     table: str,
-) -> spatter.TableRef<Pg> from {} {
-    spatter.TableRef.from_parts<Pg>(schema, table, .None)
+    columns: [str],
+) -> spatter.Table<Pg, T> from {} {
+    spatter.Table.from_parts<Pg, T>(schema, table, .None, columns)
 }
 
-/// Internal helper referenced by `@derive(spatter.pg.Table)` to build an aliased `TableRef<Pg>`.
+/// Internal helper referenced by `@derive(spatter.pg.Table)` to build an aliased `spatter.Table<Pg, T>`.
 @inline
-pub fn spatter.pg.internal.derive_table_ref_alias(
+pub fn spatter.pg.internal.derive_table_alias<T>(
     schema: Option<str>,
     table: str,
     alias: str,
-) -> spatter.TableRef<Pg> from {} {
-    spatter.TableRef.from_parts<Pg>(schema, table, .Some(alias.clone()))
+    columns: [str],
+) -> spatter.Table<Pg, T> from {} {
+    spatter.Table.from_parts<Pg, T>(schema, table, .Some(alias.clone()), columns)
 }
 
 /// Internal helper referenced by `@derive(spatter.pg.Table)` for `drop_table_sql`.
@@ -128,14 +130,14 @@ pub fn spatter.pg.internal.derive_drop_table_sql(
     uses: [
         spatter.pg.Pg,
         spatter.Column,
-        spatter.TableRef,
+        spatter.Table,
         spatter.Assignment,
         spatter.DropOptions,
         spatter.TableMeta,
         spatter.pg.internal.derive_col,
         spatter.pg.internal.derive_col_alias,
-        spatter.pg.internal.derive_table_ref,
-        spatter.pg.internal.derive_table_ref_alias,
+        spatter.pg.internal.derive_table,
+        spatter.pg.internal.derive_table_alias,
         spatter.pg.internal.derive_drop_table_sql,
         spatter.internal.assign_val,
         sql.Row,
@@ -145,7 +147,7 @@ pub fn spatter.pg.internal.derive_drop_table_sql(
     ],
 )
 pub trait Table {
-    fn pg_table() -> spatter.TableRef<Pg> from {}
+    fn pg_table() -> spatter.Table<Pg, Self> from {}
     fn pg_create_table_sql() -> str from {}
     fn pg_drop_table_sql(opts: spatter.DropOptions) -> str from {}
 }

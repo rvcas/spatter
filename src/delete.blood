@@ -16,23 +16,11 @@ pub struct Delete<D, T> {
     priv err: Option<sql.Error>,
 }
 
-/// Start a `DELETE FROM` targeting `T`'s table.
-pub fn delete_from<D, T: TableMeta>() -> Delete<D, T> from {} {
+/// Start a `DELETE FROM` targeting `table` (e.g. `spatter.delete(User.table())`).
+pub fn delete<D, T>(table: Table<D, T>) -> Delete<D, T> from {} {
     Delete {
-        table: TableRef.from_parts<D>(T.schema_name(), T.table_name(), .None),
-        table_cols: T.column_names(),
-        wheres: [],
-        unbounded: false,
-        returning: .None,
-        err: .None,
-    }
-}
-
-/// Start a `DELETE FROM` targeting an explicit `TableRef<D>`.
-pub fn delete_ref<D, T>(table: TableRef<D>) -> Delete<D, T> from {} {
-    Delete {
-        table: table.clone(),
-        table_cols: [],
+        table: table.to_ref(),
+        table_cols: table.columns.clone(),
         wheres: [],
         unbounded: false,
         returning: .None,
@@ -125,7 +113,7 @@ pub fn Delete.to_sql<D: Dialect, T>(d: Delete<D, T>) -> BuiltQuery from {} fails
     let frag = d.to_fragment()
     let w = SqlWriter.new()
     w.fragment<D>(frag)?
-    w.finish()
+    w.finish<D>()
 }
 
 /// Convert `d` into a Blood `sql.Query`.

@@ -96,6 +96,16 @@ pub trait SupportsSchemaQualifier {
     fn schema_qualifier_supported() -> bool from {}
 }
 
+/// Marker trait for dialects supporting PostgreSQL-style JSONB operators (`@>`, `jsonb_exists`, `->>`).
+pub trait SupportsJsonb {
+    fn jsonb_supported() -> bool from {}
+}
+
+/// Marker trait for dialects supporting POSIX regex match operators (`~`, `~*`).
+pub trait SupportsRegex {
+    fn regex_supported() -> bool from {}
+}
+
 /// Return true if `name` is a valid unquoted SQL identifier (`^[A-Za-z_][A-Za-z0-9_]*$`,
 /// length 1..=128 bytes). Rejects quotes, spaces, semicolons, dots, NULs, comment markers,
 /// and non-ASCII bytes.

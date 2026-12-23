@@ -35,14 +35,14 @@ test "SELECT with JOIN, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET" {
     let p = Article.cols()
     let cnt = spatter.count(p.id)
 
-    let q = spatter.pg.select_cols<AuthorStats>(
+    let q = spatter.select_cols(
         Author.table(),
         [a.email.select(), cnt.select_as("article_count")],
     )
         .inner_join(Article.table(), spatter.eq_col(p.author_id, a.id))
         .filter(p.published.eq(true))
         .group_by([a.email.select()])
-        .having(spatter.gte_expr(cnt, spatter.val<spatter.pg.Pg, i64>(2)))
+        .having(spatter.gte_expr(cnt, spatter.val(2)))
         .order(spatter.desc_expr(cnt))
         .limit(10)
         .offset(20)
@@ -58,20 +58,20 @@ test "SELECT with CTE and EXISTS / IN subqueries preserves sequential Postgres p
     let a = Author.cols()
     let p = Article.cols()
 
-    let published_articles = spatter.pg.select_scalar(Article.table(), p.author_id.to_expr())
+    let published_articles = spatter.select_scalar(Article.table(), p.author_id.to_expr())
         .filter(p.published.eq(true))
 
-    let active_cte = spatter.pg.select<Author>()
+    let active_cte = spatter.select(Author.table())
         .filter(a.views.gte(100))
 
-    let cte_tbl = spatter.pg.table_ref("top_authors")
+    let cte_tbl = spatter.pg.table("top_authors")
     let cte_id = spatter.pg.col<i64>("top_authors", "id")
 
-    let q = spatter.pg.select_cols<i64>(cte_tbl, [cte_id.select()])
+    let q = spatter.select_cols(cte_tbl, [cte_id.select()])
         .with_cte("top_authors", active_cte)
         .filter(spatter.in_subquery(cte_id, published_articles))
         .filter(spatter.exists(
-            spatter.pg.select_scalar(Article.table(), spatter.val<spatter.pg.Pg, i64>(1))
+            spatter.select_scalar(Article.table(), spatter.val(1i64))
                 .filter(spatter.eq_col(p.author_id, cte_id)),
         ))
         .to_sql()?
@@ -87,7 +87,7 @@ test "INSERT single-row, multi-row, ON CONFLICT DO NOTHING / DO UPDATE, and RETU
     let a = Author.cols()
 
     // Fluent single-row insert with ON CONFLICT DO UPDATE + RETURNING
-    let ins = spatter.pg.insert<Author>()
+    let ins = spatter.insert(Author.table())
         .set(a.email, "ada@example.com")
         .set_null(a.bio)
         .set(a.views, 0)
@@ -109,7 +109,7 @@ test "INSERT single-row, multi-row, ON CONFLICT DO NOTHING / DO UPDATE, and RETU
     // Multi-row batch insert using derived Author.to_values + ON CONFLICT DO NOTHING
     let row1 = Author { id: 1, email: "a@x.dev", bio: .Some("first"), views: 5 }
     let row2 = Author { id: 2, email: "b@x.dev", bio: .None, views: 0 }
-    let batch = spatter.pg.insert<Author>()
+    let batch = spatter.insert(Author.table())
         .values_many([Author.to_values(row1), Author.to_values(row2)])
         .on_conflict_target_do_nothing(["email"])
         .to_sql()?
@@ -120,14 +120,14 @@ test "INSERT single-row, multi-row, ON CONFLICT DO NOTHING / DO UPDATE, and RETU
     assert batch.params[6] == sql.null()
 
     // Duplicate column rejected
-    let dup = try spatter.pg.insert<Author>()
+    let dup = try spatter.insert(Author.table())
         .set(a.email, "x@y.com")
         .set(a.email, "z@y.com")
         .to_sql()
     assert dup is .Err(sql.Error.Usage)
 
     // Mismatched column order across rows rejected
-    let bad_batch = try spatter.pg.insert<Author>()
+    let bad_batch = try spatter.insert(Author.table())
         .values([spatter.set(a.email, "a@x.dev"), spatter.set(a.views, 1)])
         .values([spatter.set(a.views, 2), spatter.set(a.email, "b@x.dev")])
         .to_sql()
@@ -139,34 +139,34 @@ test "UPDATE expression sets, FROM clause, safety guards, and RETURNING" {
     let p = Article.cols()
 
     // Missing WHERE fails without allow_unbounded
-    let unbounded_err = try spatter.pg.update<Author>()
+    let unbounded_err = try spatter.update(Author.table())
         .set(a.views, 0)
         .to_sql()
     assert unbounded_err is .Err(sql.Error.Usage)
 
     // Explicit allow_unbounded succeeds
-    let unbounded_ok = spatter.pg.update<Author>()
+    let unbounded_ok = spatter.update(Author.table())
         .set(a.views, 0)
         .allow_unbounded()
         .to_sql()?
     assert unbounded_ok.sql == "UPDATE \"authors\" SET \"views\" = $1"
 
     // Empty SET fails
-    let empty_set = try spatter.pg.update<Author>()
+    let empty_set = try spatter.update(Author.table())
         .filter(a.id.eq(1))
         .to_sql()
     assert empty_set is .Err(sql.Error.Usage)
 
     // Duplicate SET fails
-    let dup_set = try spatter.pg.update<Author>()
+    let dup_set = try spatter.update(Author.table())
         .set(a.views, 1)
         .set(a.views, 2)
         .filter(a.id.eq(1))
         .to_sql()
     assert dup_set is .Err(sql.Error.Usage)
 
-    // Rich Postgres UPDATE ... SET expr, NULL, DEFAULT ... FROM ... WHERE ... RETURNING
-    let upd = spatter.pg.update<Author>()
+    // Rich Postgres UPDATE ... SET expr, NULL ... FROM ... WHERE ... RETURNING
+    let upd = spatter.update(Author.table())
         .set_expr(a.views, spatter.add_i64(a.views, 1))
         .set_null(a.bio)
         .from(Article.table())
@@ -184,10 +184,10 @@ test "UPDATE expression sets, FROM clause, safety guards, and RETURNING" {
 test "DELETE safety guard and RETURNING" {
     let a = Author.cols()
 
-    let unbounded_err = try spatter.pg.delete<Author>().to_sql()
+    let unbounded_err = try spatter.delete(Author.table()).to_sql()
     assert unbounded_err is .Err(sql.Error.Usage)
 
-    let del = spatter.pg.delete<Author>()
+    let del = spatter.delete(Author.table())
         .filter(a.id.eq(42))
         .returning_all()
         .to_sql()?
@@ -197,8 +197,9 @@ test "DELETE safety guard and RETURNING" {
     assert del.params[0] == sql.int(42)
 }
 
-test "end-to-end execution against sql.Recorder(.Postgres) decodes derived rows and records SQL" {
+test "end-to-end execution against sql.Recorder(.Postgres) decodes derived rows and custom DTOs" {
     let a = Author.cols()
+    let p = Article.cols()
     provide { sql.Recorder(sql.Dialect.Postgres) } {
         // Queue a result set for SELECT.all()
         sql.RecorderCtrl.push_rows(sql.Rows {
@@ -209,7 +210,7 @@ test "end-to-end execution against sql.Recorder(.Postgres) decodes derived rows 
             ],
         })
 
-        let rows = spatter.pg.select<Author>()
+        let rows = spatter.select(Author.table())
             .filter(a.views.gte(50))
             .order(a.id.asc())
             .all()?
@@ -218,12 +219,30 @@ test "end-to-end execution against sql.Recorder(.Postgres) decodes derived rows 
         assert rows[0] == Author { id: 1, email: "ada@example.com", bio: .Some("pioneer"), views: 99 }
         assert rows[1] == Author { id: 2, email: "grace@example.com", bio: .None, views: 150 }
 
-        // Queue a scalar COUNT(*) response
+        // Queue a custom projection DTO result via BuiltQuery.all<AuthorStats>()
+        sql.RecorderCtrl.push_rows(sql.Rows {
+            columns: ["email", "article_count"],
+            items: [
+                sql.Record { vals: [sql.text("ada@example.com"), sql.int(4)] },
+            ],
+        })
+        let stats = spatter.select_cols(
+            Author.table(),
+            [a.email.select(), spatter.count(p.id).select_as("article_count")],
+        )
+            .inner_join(Article.table(), spatter.eq_col(p.author_id, a.id))
+            .group_by([a.email.select()])
+            .to_sql()?
+            .all<AuthorStats>()?
+        assert stats.len() == 1
+        assert stats[0] == AuthorStats { email: "ada@example.com", article_count: 4 }
+
+        // Queue a scalar COUNT(*) response — dialect inferred automatically from Author.table()!
         sql.RecorderCtrl.push_rows(sql.Rows {
             columns: ["count"],
             items: [sql.Record { vals: [sql.int(2)] }],
         })
-        let total = spatter.pg.select_scalar(Author.table(), spatter.count_all<spatter.pg.Pg>())
+        let total = spatter.select_scalar(Author.table(), spatter.count_all())
             .scalar()?
         assert total == 2
 
@@ -234,7 +253,7 @@ test "end-to-end execution against sql.Recorder(.Postgres) decodes derived rows 
                 sql.Record { vals: [sql.int(3), sql.text("linus@example.com"), sql.null(), sql.int(0)] },
             ],
         })
-        let created: Author = spatter.pg.insert<Author>()
+        let created = spatter.insert(Author.table())
             .set(a.email, "linus@example.com")
             .set_null(a.bio)
             .set(a.views, 0)
@@ -244,7 +263,7 @@ test "end-to-end execution against sql.Recorder(.Postgres) decodes derived rows 
 
         // Queue an exec count for UPDATE.exec()
         sql.RecorderCtrl.push_exec(1)
-        let changed = spatter.pg.update<Author>()
+        let changed = spatter.update(Author.table())
             .set(a.views, 10)
             .filter(a.id.eq(3))
             .exec()?
@@ -252,14 +271,14 @@ test "end-to-end execution against sql.Recorder(.Postgres) decodes derived rows 
 
         // Verify recorded calls include exact Postgres SQL
         let calls = sql.RecorderCtrl.calls()
-        assert calls.len() >= 4
+        assert calls.len() >= 5
     }
 }
 
 test "running a Postgres Spatter query against a non-Postgres Db fails with Error.Usage" {
     let a = Author.cols()
     provide { sql.Recorder(sql.Dialect.Mysql) } {
-        let res = try spatter.pg.select<Author>()
+        let res = try spatter.select(Author.table())
             .filter(a.id.eq(1))
             .all()
         assert res is .Err(sql.Error.Usage)
