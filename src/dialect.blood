@@ -69,6 +69,11 @@ pub trait SupportsInsertIgnore {
     fn insert_ignore_supported() -> bool from {}
 }
 
+/// Marker trait for dialects supporting SQLite `INSERT OR IGNORE INTO ...` / `INSERT OR REPLACE INTO ...`.
+pub trait SupportsInsertOrConflict {
+    fn insert_or_conflict_supported() -> bool from {}
+}
+
 /// Marker trait for dialects supporting case-insensitive `ILIKE` / `NOT ILIKE`
 /// (PostgreSQL; not MySQL or SQLite).
 pub trait SupportsIlike {

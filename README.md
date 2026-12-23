@@ -2,16 +2,16 @@
 
 A Drizzle-like, compile-time type-safe SQL query builder and schema toolkit for the [Blood](https://github.com/anomalyco/blood) programming language.
 
-Just like Drizzle, you only touch dialect-specific modules (`spatter.pg`, `spatter.mysql`, and future `spatter.sqlite`) when **defining schemas and DDL**. All query building (`spatter.select`, `spatter.insert`, `spatter.update`, `spatter.delete`) and operators (`spatter.eq`, `spatter.and`, `spatter.ilike`, `spatter.jsonb_contains`, `spatter.set_values`, ...) live under top-level `spatter.*` and infer the dialect, row type, insert model, and update patch directly from your table handle (`User.table()`).
+Just like Drizzle, you only touch dialect-specific modules (`spatter.pg`, `spatter.mysql`, `spatter.sqlite`) when **defining schemas and DDL**. All query building (`spatter.select`, `spatter.insert`, `spatter.update`, `spatter.delete`) and operators (`spatter.eq`, `spatter.and`, `spatter.ilike`, `spatter.jsonb_contains`, `spatter.set_values`, ...) live under top-level `spatter.*` and infer the dialect, row type, insert model, and update patch directly from your table handle (`User.table()`).
 
 Spatter sits on top of Blood's first-party `sql` service seam (`sql.Db`, `sql.Val`, `sql.Row`, `sql.Query`), giving you:
 
-- **Drizzle-style `.{ ... }` inserts & updates**: `@derive(spatter.pg.Table)` and `@derive(spatter.mysql.Table)` emit `{T}.New` and `{T}.Patch` with field defaults, so `.values(.{ email: "ada@acme.com" })` enforces required columns at compile time, omits `serial` / `identity` / `auto_increment` / `default_sql` / `Option<T>` columns automatically, and `.set(.{ views: .Set(10), bio: .Clear })` rejects `NULL` on `NOT NULL` columns at compile time.
+- **Drizzle-style `.{ ... }` inserts & updates**: `@derive(spatter.pg.Table)`, `@derive(spatter.mysql.Table)`, and `@derive(spatter.sqlite.Table)` emit `{T}.New` and `{T}.Patch` with field defaults, so `.values(.{ email: "ada@acme.com" })` enforces required columns at compile time, omits `serial` / `identity` / `auto_increment` / `default_sql` / `Option<T>` columns automatically, and `.set(.{ views: .Set(10), bio: .Clear })` rejects `NULL` on `NOT NULL` columns at compile time.
 - **Compile-time column & expression typing** via phantom-typed `spatter.Column<D, T>` and `spatter.Expr<D, T>` — comparing an `i64` column against a `str`, or mixing columns from different dialects, fails at compile time.
-- **Compile-time dialect capability gating** via `spatter.Dialect` and capability marker traits (`SupportsReturning`, `SupportsOnConflict`, `SupportsOnDuplicateKey`, `SupportsInsertIgnore`, `SupportsIlike`, `SupportsNullsOrder`, `SupportsDistinctOn`, `SupportsRowLock`, `SupportsUpdateFrom`, `SupportsSchemaQualifier`, `SupportsJsonb`, `SupportsRegex`).
-- **PostgreSQL (`spatter.pg`) & MySQL (`spatter.mysql`) ready today**, designed so `spatter.sqlite` plugs into the exact same core builders.
-- **Drizzle-style programmatic schema & DDL builders** for PostgreSQL (`BIGSERIAL`, `JSONB`, `GIN`/`BTREE`/partial indexes) and MySQL (`AUTO_INCREMENT`, `UNSIGNED`, `ENUM`, `ON UPDATE CURRENT_TIMESTAMP`, InnoDB table-level `FOREIGN KEY`, `ENGINE`/`CHARSET`/`COLLATE`).
-- **Full SQL builder coverage**: `SELECT` (CTEs, `DISTINCT` / `DISTINCT ON`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS` joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` + `NULLS FIRST`/`LAST`, `LIMIT`/`OFFSET`, `FOR UPDATE`/`FOR SHARE`, subqueries), `INSERT` (single & batch `.{ ... }` with automatic column union, `DEFAULT VALUES` / MySQL `() VALUES ()`, `INSERT IGNORE`, `ON CONFLICT DO NOTHING / DO UPDATE`, `ON DUPLICATE KEY UPDATE`, `RETURNING`), `UPDATE` (`.{ ... }` patches, SQL expressions, `FROM`, unbounded guard, `RETURNING`), and `DELETE` (unbounded guard, `RETURNING`).
+- **Compile-time dialect capability gating** via `spatter.Dialect` and capability marker traits (`SupportsReturning`, `SupportsOnConflict`, `SupportsOnDuplicateKey`, `SupportsInsertIgnore`, `SupportsInsertOrConflict`, `SupportsIlike`, `SupportsNullsOrder`, `SupportsDistinctOn`, `SupportsRowLock`, `SupportsUpdateFrom`, `SupportsSchemaQualifier`, `SupportsJsonb`, `SupportsRegex`).
+- **PostgreSQL (`spatter.pg`), MySQL (`spatter.mysql`), and SQLite (`spatter.sqlite`) out of the box**, all sharing one dialect-generic query core.
+- **Drizzle-style programmatic schema & DDL builders** for PostgreSQL (`BIGSERIAL`, `JSONB`, `GIN`/`BTREE`/partial indexes), MySQL (`AUTO_INCREMENT`, `UNSIGNED`, `ENUM`, `ON UPDATE CURRENT_TIMESTAMP`, InnoDB table-level `FOREIGN KEY`, `ENGINE`/`CHARSET`/`COLLATE`), and SQLite (`INTEGER PRIMARY KEY AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, partial indexes).
+- **Full SQL builder coverage**: `SELECT` (CTEs, `DISTINCT` / `DISTINCT ON`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS` joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` + `NULLS FIRST`/`LAST`, `LIMIT`/`OFFSET`, `FOR UPDATE`/`FOR SHARE`, subqueries), `INSERT` (single & batch `.{ ... }` with automatic column union, `DEFAULT VALUES` / MySQL `() VALUES ()`, `INSERT IGNORE`, `INSERT OR IGNORE` / `OR REPLACE`, `ON CONFLICT DO NOTHING / DO UPDATE`, `ON DUPLICATE KEY UPDATE`, `RETURNING`), `UPDATE` (`.{ ... }` patches, SQL expressions, `FROM`, unbounded guard, `RETURNING`), and `DELETE` (unbounded guard, `RETURNING`).
 
 ## Installation
 
@@ -22,7 +22,7 @@ blood pkg add github:rvcas/spatter --branch main --caps Clock
 blood pkg lock
 ```
 
-To execute queries against PostgreSQL, also add Blood's `sql` and `sql.pg` packages (`blood pkg add sql.pg`).
+To execute queries against a database, also add the matching Blood `sql` driver (`blood pkg add sql.pg` or `blood pkg add sql.sqlite`).
 
 ## Quickstart (PostgreSQL)
 
@@ -42,7 +42,7 @@ pub struct User {
 }
 ```
 
-`@derive(spatter.pg.Table)` (and `@derive(spatter.mysql.Table)`) emits:
+`@derive(spatter.<dialect>.Table)` (`pg`, `mysql`, or `sqlite`) emits:
 - `User.table()` -> `spatter.Table<D, User, User.New, User.Patch>` and `User.table_as("u")`
 - `User.Cols` (`User.cols()`, `User.as_alias("u")`) with phantom-typed `spatter.Column<D, FieldTy>` fields
 - `User.New` (`impl spatter.InsertRow`) — required fields stay required; `serial`, `identity`, `auto_increment`, `default_sql`, and `Option<T>` fields default to `.None`
@@ -141,7 +141,45 @@ let changed = spatter.update(Customer.table())
     .exec()?
 ```
 
-### 4. Programmatic Schema & Index DDL
+### 4. SQLite (`spatter.sqlite`)
+
+Swap in `@derive(spatter.sqlite.Table)` for SQLite 3.35+ (`STRICT`, `WITHOUT ROWID`, `INTEGER PRIMARY KEY AUTOINCREMENT`, `RETURNING`, `ON CONFLICT`, `INSERT OR IGNORE`/`OR REPLACE`, `NULLS FIRST`/`LAST`, `UPDATE ... FROM`), while `FOR UPDATE`, `ILIKE`, and `ON DUPLICATE KEY UPDATE` are rejected at compile time:
+
+```blood
+@derive(spatter.sqlite.Table, Eq, Show)
+@spatter.sqlite.Table(name: "notes", strict: true)
+pub struct Note {
+    @spatter.sqlite.Table(pk: true, auto_increment: true)
+    pub id: i64,
+    @spatter.sqlite.Table(unique: true)
+    pub slug: str,
+    pub body: Option<str>,
+    @spatter.sqlite.Table(default_sql: "0")
+    pub pinned: bool,
+}
+
+let n = Note.cols()
+
+// INSERT with `.{ ... }` + ON CONFLICT DO UPDATE + RETURNING (SQLite 3.35+)
+let saved = spatter.insert(Note.table())
+    .values(.{ slug: "hello-sqlite", body: .Some("fast") })
+    .on_conflict_do_update(["slug"], [spatter.set_excluded(n.body)])
+    .returning_one()?
+
+// INSERT OR REPLACE INTO
+let replaced = spatter.insert(Note.table())
+    .or_replace()
+    .values(.{ slug: "hello-sqlite", body: .Some("updated") })
+    .returning_one()?
+
+// Typed UPDATE patch + RETURNING
+let updated = spatter.update(Note.table())
+    .set(.{ body: .Clear, pinned: .Set(true) })
+    .filter(n.id.eq(saved.id))
+    .returning_one()?
+```
+
+### 5. Programmatic Schema & Index DDL
 
 ```blood
 // PostgreSQL
@@ -166,31 +204,45 @@ let products = spatter.mysql.mysql_table("products", [
 let products = spatter.mysql.with_engine(move products, "InnoDB")
 let products = spatter.mysql.with_charset(move products, "utf8mb4")
 let mysql_ddl = spatter.mysql.create_table_sql(products)?
+
+// SQLite (STRICT + partial index)
+let sessions = spatter.sqlite.with_strict(spatter.sqlite.sqlite_table("sessions", [
+    spatter.sqlite.integer("id").auto_increment(),
+    spatter.sqlite.text("token").not_null().unique(),
+    spatter.sqlite.boolean("revoked").not_null().default_sql("0"),
+]))
+let sessions = spatter.sqlite.with_index(
+    move sessions,
+    spatter.sqlite.partial_index("idx_active_sessions", "sessions", ["token"], "revoked = 0"),
+)
+let sqlite_ddls = spatter.sqlite.table_ddl_statements(sessions)?
 ```
 
 ## Multi-Dialect Architecture
 
-Spatter separates the dialect-agnostic query AST and fluent builders (`namespace spatter`) from dialect schema/DDL modules (`namespace spatter.pg`, `namespace spatter.mysql`):
+Spatter separates the dialect-agnostic query AST and fluent builders (`namespace spatter`) from dialect schema/DDL modules (`namespace spatter.pg`, `namespace spatter.mysql`, `namespace spatter.sqlite`):
 
-| Capability | `spatter.pg` | `spatter.mysql` | `spatter.sqlite` (planned) |
+| Capability | `spatter.pg` | `spatter.mysql` | `spatter.sqlite` |
 |---|---|---|---|
 | Quoting | `"ident"` | `` `ident` `` | `"ident"` |
 | Placeholders | `$1, $2, ...` | `?` | `?` |
 | Empty-row insert | `DEFAULT VALUES` | `() VALUES ()` | `DEFAULT VALUES` |
+| `SET col = DEFAULT` | Yes | Yes | No (rejected) |
 | `SupportsReturning` | Yes | No (compile error) | Yes |
 | `SupportsOnConflict` | Yes | No (compile error) | Yes |
 | `SupportsOnDuplicateKey` | No (compile error) | Yes | No (compile error) |
 | `SupportsInsertIgnore` | No (compile error) | Yes | No (compile error) |
+| `SupportsInsertOrConflict` | No (compile error) | No (compile error) | Yes |
 | `SupportsIlike` | Yes | No | No |
 | `SupportsNullsOrder` | Yes | No | Yes |
 | `SupportsDistinctOn` | Yes | No | No |
-| `SupportsRowLock` | Yes | Yes | No |
+| `SupportsRowLock` | Yes | Yes | No (compile error) |
 | `SupportsUpdateFrom` | Yes | No | Yes |
 | `SupportsSchemaQualifier` | Yes | No | No |
 | `SupportsJsonb` | Yes | No | No |
 | `SupportsRegex` | Yes | No | No |
 
-Adding a new dialect only requires defining a zero-sized marker struct implementing `spatter.Dialect` + the relevant capability traits, dialect DDL helpers, and a `@derive(spatter.<dialect>.Table)` macro — all core query builders (`spatter.select`, `spatter.insert`, `spatter.update`, `spatter.delete`, `Expr`, `Column`, `Table`, `SqlWriter`) are already dialect-generic.
+Adding another dialect only requires defining a zero-sized marker struct implementing `spatter.Dialect` + the relevant capability traits, dialect DDL helpers, and a `@derive(spatter.<dialect>.Table)` macro — all core query builders (`spatter.select`, `spatter.insert`, `spatter.update`, `spatter.delete`, `Expr`, `Column`, `Table`, `SqlWriter`) are already dialect-generic.
 
 ## Development
 

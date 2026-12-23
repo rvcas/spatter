@@ -51,6 +51,15 @@ priv fn write_returning<D>(ret: ReturningClause<D>, mut f: SqlFragment) from {} 
     }
 }
 
+/// Dialect-gated `INSERT` verb prefix (`INSERT`, MySQL `INSERT IGNORE`, SQLite `INSERT OR ...`).
+@derive(Copy, Eq, Show)
+priv enum InsertVerb {
+    Standard,
+    Ignore,
+    OrIgnore,
+    OrReplace,
+}
+
 /// Fluent, compile-time typed `INSERT` builder targeting table `T` (insert model `N`) on dialect `D`.
 @derive(Eq, Show)
 pub struct Insert<D, T, N> {
@@ -60,7 +69,7 @@ pub struct Insert<D, T, N> {
     priv raw_rows: Vec<Vec<Assignment<D>>>,
     priv current_row: Vec<Assignment<D>>,
     priv default_values: bool,
-    priv ignore_errors: bool,
+    priv verb: InsertVerb,
     priv conflict: ConflictClause<D>,
     priv returning: ReturningClause<D>,
     priv err: Option<sql.Error>,
@@ -75,7 +84,7 @@ pub fn insert<D, T, N, P>(table: Table<D, T, N, P>) -> Insert<D, T, N> from {} {
         raw_rows: [],
         current_row: [],
         default_values: false,
-        ignore_errors: false,
+        verb: .Standard,
         conflict: .None,
         returning: .None,
         err: .None,
@@ -85,7 +94,21 @@ pub fn insert<D, T, N, P>(table: Table<D, T, N, P>) -> Insert<D, T, N> from {} {
 /// Emit `INSERT IGNORE INTO ...` (compile-time gated to `D: SupportsInsertIgnore`, e.g. MySQL).
 pub fn Insert.ignore<D: SupportsInsertIgnore, T, N>(move ins: Insert<D, T, N>) -> Insert<D, T, N> from {} {
     let out = move ins
-    out.ignore_errors = true
+    out.verb = .Ignore
+    out
+}
+
+/// Emit `INSERT OR IGNORE INTO ...` (compile-time gated to `D: SupportsInsertOrConflict`, e.g. SQLite).
+pub fn Insert.or_ignore<D: SupportsInsertOrConflict, T, N>(move ins: Insert<D, T, N>) -> Insert<D, T, N> from {} {
+    let out = move ins
+    out.verb = .OrIgnore
+    out
+}
+
+/// Emit `INSERT OR REPLACE INTO ...` (compile-time gated to `D: SupportsInsertOrConflict`, e.g. SQLite).
+pub fn Insert.or_replace<D: SupportsInsertOrConflict, T, N>(move ins: Insert<D, T, N>) -> Insert<D, T, N> from {} {
+    let out = move ins
+    out.verb = .OrReplace
     out
 }
 
@@ -369,12 +392,61 @@ priv fn insert_uses_default_values<D, T, N>(ins: Insert<D, T, N>) -> bool from {
     false
 }
 
+priv fn insert_uses_default_keyword<D, T, N>(ins: Insert<D, T, N>) -> bool from {} {
+    if !ins.model_rows.is_empty() {
+        let first = ins.model_rows[0]
+        let total_cols = first.len()
+        for c in 0..total_cols {
+            let used = false
+            for r in 0..ins.model_rows.len() {
+                if ins.model_rows[r].len() == total_cols && !ins.model_rows[r][c].omitted {
+                    used = true
+                }
+            }
+            if used {
+                for r in 0..ins.model_rows.len() {
+                    if ins.model_rows[r].len() == total_cols && ins.model_rows[r][c].value is .Default {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    for r in 0..ins.raw_rows.len() {
+        for c in 0..ins.raw_rows[r].len() {
+            if ins.raw_rows[r][c].value is .Default { return true }
+        }
+    }
+    for c in 0..ins.current_row.len() {
+        if ins.current_row[c].value is .Default { return true }
+    }
+    match ins.conflict {
+        .DoUpdate { sets, .. } => {
+            for i in 0..sets.len() {
+                if sets[i].value is .Default { return true }
+            }
+        },
+        .OnDuplicateKeyUpdate { sets } => {
+            for i in 0..sets.len() {
+                if sets[i].value is .Default { return true }
+            }
+        },
+        _ => {},
+    }
+    false
+}
+
 /// Assemble `ins` into a dialect-neutral `SqlFragment`.
 pub fn Insert.to_fragment<D, T, N>(ins: Insert<D, T, N>) -> SqlFragment from {} {
     if ins.err is .Some(e) {
         return SqlFragment.error(e)
     }
-    let prefix = if ins.ignore_errors { "INSERT IGNORE INTO " } else { "INSERT INTO " }
+    let prefix = match ins.verb {
+        .Standard => "INSERT INTO ",
+        .Ignore => "INSERT IGNORE INTO ",
+        .OrIgnore => "INSERT OR IGNORE INTO ",
+        .OrReplace => "INSERT OR REPLACE INTO ",
+    }
     let f = SqlFragment.lit(prefix)
     ins.table.write_to(mut f)
 
@@ -564,6 +636,9 @@ pub fn Insert.to_fragment<D, T, N>(ins: Insert<D, T, N>) -> SqlFragment from {} 
 /// Render `ins` to dialect-native SQL and bound parameters.
 pub fn Insert.to_sql<D: Dialect, T, N>(ins: Insert<D, T, N>) -> BuiltQuery from {} fails { sql.Error } {
     if insert_uses_default_values(ins) && !D.supports_default_values() {
+        fail sql.Error.Usage
+    }
+    if insert_uses_default_keyword(ins) && !D.supports_set_default() {
         fail sql.Error.Usage
     }
     let frag = ins.to_fragment()

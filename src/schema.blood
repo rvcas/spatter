@@ -120,6 +120,8 @@ pub struct SchemaTable {
     pub engine: Option<str> = .None,
     pub charset: Option<str> = .None,
     pub collation: Option<str> = .None,
+    pub strict: bool = false,
+    pub without_rowid: bool = false,
 }
 
 /// Parse a `"table.column"` or `"schema.table.column"` reference string into a `ForeignKey`.
