@@ -56,7 +56,7 @@ let u = User.cols()
 
 // Typed SELECT (compile-time checked column types + Postgres ILIKE)
 let users = spatter.pg.select<User>()
-    .where_cond(spatter.and(u.views.gte(10), u.email.ilike("%@acme.com")))
+    .filter(spatter.and(u.views.gte(10), u.email.ilike("%@acme.com")))
     .order(spatter.desc_nulls_last(u.views))
     .limit(20)
     .all()?
@@ -72,12 +72,12 @@ let saved = spatter.pg.insert<User>()
 // UPDATE with typed expression & unbounded safety guard
 let updated = spatter.pg.update<User>()
     .set_expr(u.views, spatter.add_i64(u.views, 1))
-    .where_cond(u.id.eq(saved.id))
+    .filter(u.id.eq(saved.id))
     .exec()?
 
 // DELETE with RETURNING
 let deleted = spatter.pg.delete<User>()
-    .where_cond(u.id.eq(saved.id))
+    .filter(u.id.eq(saved.id))
     .returning_opt()?
 ```
 

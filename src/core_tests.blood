@@ -75,7 +75,7 @@ test "typed comparison and boolean expressions render sequentially for Postgres"
     )
 
     let q = spatter.pg.select_cols<i64>(t, [id_col.select()])
-        .where_cond(cond)
+        .filter(cond)
         .to_sql()?
 
     assert q.sql == "SELECT \"users\".\"id\" FROM \"users\" WHERE ((\"users\".\"id\" = $1 OR \"users\".\"age\" BETWEEN $2 AND $3) AND (\"users\".\"email\" ILIKE $4 AND (\"users\".\"bio\" IS NOT NULL AND \"users\".\"bio\" = $5)))"
@@ -93,20 +93,20 @@ test "empty in_array and not_in_array emit safe SQL predicates" {
     let empty_ids: Vec<i64> = []
 
     let q_in = spatter.pg.select_cols<i64>(t, [id_col.select()])
-        .where_cond(id_col.in_array(empty_ids.view_of()))
+        .filter(id_col.in_array(empty_ids.view_of()))
         .to_sql()?
     assert q_in.sql == "SELECT \"users\".\"id\" FROM \"users\" WHERE 1 = 0"
     assert q_in.params.len() == 0
 
     let q_not_in = spatter.pg.select_cols<i64>(t, [id_col.select()])
-        .where_cond(id_col.not_in_array(empty_ids.view_of()))
+        .filter(id_col.not_in_array(empty_ids.view_of()))
         .to_sql()?
     assert q_not_in.sql == "SELECT \"users\".\"id\" FROM \"users\" WHERE 1 = 1"
     assert q_not_in.params.len() == 0
 
     let ids: Vec<i64> = [1, 2, 3]
     let q_non_empty = spatter.pg.select_cols<i64>(t, [id_col.select()])
-        .where_cond(id_col.in_array(ids.view_of()))
+        .filter(id_col.in_array(ids.view_of()))
         .to_sql()?
     assert q_non_empty.sql == "SELECT \"users\".\"id\" FROM \"users\" WHERE \"users\".\"id\" IN ($1, $2, $3)"
     assert q_non_empty.params.len() == 3
@@ -122,8 +122,8 @@ test "raw sql escape hatch rebases Postgres placeholders without touching string
     )
 
     let q = spatter.pg.select_cols<i64>(t, [id_col.select()])
-        .where_cond(id_col.gt(100))
-        .where_cond(custom)
+        .filter(id_col.gt(100))
+        .filter(custom)
         .to_sql()?
 
     assert q.sql == "SELECT \"events\".\"id\" FROM \"events\" WHERE (\"events\".\"id\" > $1) AND (payload->>'café' <> '$1' AND tag = $2 AND score >= $3)"
@@ -146,7 +146,7 @@ test "and_some drops None predicates cleanly" {
     ]
     let combined = spatter.and_some(opts.view_of())
     let q = spatter.pg.select_cols<i64>(t, [id_col.select()])
-        .where_opt(combined)
+        .filter_opt(combined)
         .to_sql()?
 
     assert q.sql == "SELECT \"users\".\"id\" FROM \"users\" WHERE (\"users\".\"id\" >= $1) AND (\"users\".\"email\" LIKE $2)"
@@ -158,7 +158,7 @@ test "multi-dialect extensibility with MockMysql renders backticks, ? placeholde
     let stock_col = spatter.Column.new<MockMysql, i64>("items", "stock")
 
     let sel = spatter.select_from<MockMysql, MockItem>()
-        .where_cond(spatter.and(sku_col.eq("WIDGET-1"), stock_col.gt(0)))
+        .filter(spatter.and(sku_col.eq("WIDGET-1"), stock_col.gt(0)))
         .order(stock_col.desc())
         .limit(10)
         .for_update()

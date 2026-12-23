@@ -40,7 +40,7 @@ test "SELECT with JOIN, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET" {
         [a.email.select(), cnt.select_as("article_count")],
     )
         .inner_join(Article.table(), spatter.eq_col(p.author_id, a.id))
-        .where_cond(p.published.eq(true))
+        .filter(p.published.eq(true))
         .group_by([a.email.select()])
         .having(spatter.gte_expr(cnt, spatter.val<spatter.pg.Pg, i64>(2)))
         .order(spatter.desc_expr(cnt))
@@ -59,20 +59,20 @@ test "SELECT with CTE and EXISTS / IN subqueries preserves sequential Postgres p
     let p = Article.cols()
 
     let published_articles = spatter.pg.select_scalar(Article.table(), p.author_id.to_expr())
-        .where_cond(p.published.eq(true))
+        .filter(p.published.eq(true))
 
     let active_cte = spatter.pg.select<Author>()
-        .where_cond(a.views.gte(100))
+        .filter(a.views.gte(100))
 
     let cte_tbl = spatter.pg.table_ref("top_authors")
     let cte_id = spatter.pg.col<i64>("top_authors", "id")
 
     let q = spatter.pg.select_cols<i64>(cte_tbl, [cte_id.select()])
         .with_cte("top_authors", active_cte)
-        .where_cond(spatter.in_subquery(cte_id, published_articles))
-        .where_cond(spatter.exists(
+        .filter(spatter.in_subquery(cte_id, published_articles))
+        .filter(spatter.exists(
             spatter.pg.select_scalar(Article.table(), spatter.val<spatter.pg.Pg, i64>(1))
-                .where_cond(spatter.eq_col(p.author_id, cte_id)),
+                .filter(spatter.eq_col(p.author_id, cte_id)),
         ))
         .to_sql()?
 
@@ -153,7 +153,7 @@ test "UPDATE expression sets, FROM clause, safety guards, and RETURNING" {
 
     // Empty SET fails
     let empty_set = try spatter.pg.update<Author>()
-        .where_cond(a.id.eq(1))
+        .filter(a.id.eq(1))
         .to_sql()
     assert empty_set is .Err(sql.Error.Usage)
 
@@ -161,7 +161,7 @@ test "UPDATE expression sets, FROM clause, safety guards, and RETURNING" {
     let dup_set = try spatter.pg.update<Author>()
         .set(a.views, 1)
         .set(a.views, 2)
-        .where_cond(a.id.eq(1))
+        .filter(a.id.eq(1))
         .to_sql()
     assert dup_set is .Err(sql.Error.Usage)
 
@@ -170,8 +170,8 @@ test "UPDATE expression sets, FROM clause, safety guards, and RETURNING" {
         .set_expr(a.views, spatter.add_i64(a.views, 1))
         .set_null(a.bio)
         .from(Article.table())
-        .where_cond(spatter.eq_col(p.author_id, a.id))
-        .where_cond(p.published.eq(true))
+        .filter(spatter.eq_col(p.author_id, a.id))
+        .filter(p.published.eq(true))
         .returning_cols([a.id.select(), a.views.select()])
         .to_sql()?
 
@@ -188,7 +188,7 @@ test "DELETE safety guard and RETURNING" {
     assert unbounded_err is .Err(sql.Error.Usage)
 
     let del = spatter.pg.delete<Author>()
-        .where_cond(a.id.eq(42))
+        .filter(a.id.eq(42))
         .returning_all()
         .to_sql()?
 
@@ -210,7 +210,7 @@ test "end-to-end execution against sql.Recorder(.Postgres) decodes derived rows 
         })
 
         let rows = spatter.pg.select<Author>()
-            .where_cond(a.views.gte(50))
+            .filter(a.views.gte(50))
             .order(a.id.asc())
             .all()?
 
@@ -246,7 +246,7 @@ test "end-to-end execution against sql.Recorder(.Postgres) decodes derived rows 
         sql.RecorderCtrl.push_exec(1)
         let changed = spatter.pg.update<Author>()
             .set(a.views, 10)
-            .where_cond(a.id.eq(3))
+            .filter(a.id.eq(3))
             .exec()?
         assert changed == 1
 
@@ -260,7 +260,7 @@ test "running a Postgres Spatter query against a non-Postgres Db fails with Erro
     let a = Author.cols()
     provide { sql.Recorder(sql.Dialect.Mysql) } {
         let res = try spatter.pg.select<Author>()
-            .where_cond(a.id.eq(1))
+            .filter(a.id.eq(1))
             .all()
         assert res is .Err(sql.Error.Usage)
         // Must fail before issuing any query to the mismatched backend!

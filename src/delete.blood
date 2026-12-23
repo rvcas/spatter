@@ -41,14 +41,14 @@ pub fn delete_ref<D, T>(table: TableRef<D>) -> Delete<D, T> from {} {
 }
 
 /// Add a typed boolean predicate to `WHERE` (multiple calls compose with `AND`).
-pub fn Delete.where_cond<D, T>(move d: Delete<D, T>, cond: Expr<D, bool>) -> Delete<D, T> from {} {
+pub fn Delete.filter<D, T>(move d: Delete<D, T>, cond: Expr<D, bool>) -> Delete<D, T> from {} {
     let out = move d
     out.wheres.push(expr_frag(cond))
     out
 }
 
 /// Add an optional boolean predicate to `WHERE` (no-op when `.None`).
-pub fn Delete.where_opt<D, T>(move d: Delete<D, T>, cond: Option<Expr<D, bool>>) -> Delete<D, T> from {} {
+pub fn Delete.filter_opt<D, T>(move d: Delete<D, T>, cond: Option<Expr<D, bool>>) -> Delete<D, T> from {} {
     let out = move d
     if cond is .Some(c) {
         out.wheres.push(expr_frag(c))

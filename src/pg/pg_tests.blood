@@ -56,7 +56,7 @@ test "derive(spatter.pg.Table) emits metadata, typed columns, aliases, and DDL" 
     let alias_cols = User.as_alias("u2")
     let q = spatter.pg.select_alias<User>("u2")
         .left_join(Org.table_as("o"), spatter.eq_col(alias_cols.org_id, Org.as_alias("o").id))
-        .where_cond(alias_cols.email.ilike("%@blood-lang.org"))
+        .filter(alias_cols.email.ilike("%@blood-lang.org"))
         .to_sql()?
     assert q.sql == "SELECT \"u2\".\"id\", \"u2\".\"org_id\", \"u2\".\"email\", \"u2\".\"bio\", \"u2\".\"display_name\", \"u2\".\"age\", \"u2\".\"active\" FROM \"app\".\"users\" AS \"u2\" LEFT JOIN \"orgs\" AS \"o\" ON \"u2\".\"org_id\" = \"o\".\"id\" WHERE \"u2\".\"email\" ILIKE $1"
     assert q.params.len() == 1
@@ -118,9 +118,9 @@ test "PostgreSQL-specific JSONB, regex, DISTINCT ON, NULLS ordering, and row loc
         spatter.pg.jsonb_field_text(body, "author").select_as("author_name"),
     ])
         .distinct_on([tenant.select()])
-        .where_cond(spatter.pg.jsonb_contains(body, "{\"published\":true}"))
-        .where_cond(spatter.pg.jsonb_has_key(body, "author"))
-        .where_cond(spatter.pg.regex_imatch(title, "^blood"))
+        .filter(spatter.pg.jsonb_contains(body, "{\"published\":true}"))
+        .filter(spatter.pg.jsonb_has_key(body, "author"))
+        .filter(spatter.pg.regex_imatch(title, "^blood"))
         .order_by([
             spatter.asc_nulls_first(tenant),
             spatter.desc_nulls_last(id),
