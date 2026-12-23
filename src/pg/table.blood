@@ -1,0 +1,151 @@
+/// PostgreSQL table trait (`spatter.pg.Table`), attribute schema (`TableAttrs`), and
+/// compile-time `@derive(spatter.pg.Table)` hook.
+///
+/// Deriving `spatter.pg.Table` on a struct emits:
+/// - `{T}.Cols` with phantom-typed `spatter.Column<spatter.pg.Pg, FieldTy>` fields
+/// - `{T}.cols()` and `{T}.as_alias(alias)`
+/// - `{T}.table()` and `{T}.table_as(alias)`
+/// - `{T}.pk()`, `{T}.table_name()`, `{T}.schema_name()`, `{T}.pk_column()`, `{T}.column_names()`
+/// - `{T}.create_table_sql()` and `{T}.drop_table_sql(if_exists, cascade)`
+/// - `{T}.to_values(row)` returning `Vec<spatter.Assignment<spatter.pg.Pg>>`
+/// - `impl spatter.pg.Table for {T}`, `impl spatter.TableMeta for {T}`, and `impl sql.Row for {T}`
+namespace spatter.pg
+
+/// Attribute keys accepted by `@spatter.pg.Table(...)` on struct headers and fields.
+///
+/// Header-only keys:
+/// - `name`: required SQL table identifier (e.g. `"users"`).
+/// - `schema`: optional PostgreSQL schema identifier (e.g. `"public"` or `"app"`).
+///
+/// Field-only keys:
+/// - `pk`: marks this field as the primary key (defaults to a field named `id`).
+/// - `column`: explicit SQL column name (defaults to the Blood field name).
+/// - `unique`: emits `UNIQUE` on this column in `create_table_sql`.
+/// - `serial`: maps integer PKs to PostgreSQL `SMALLSERIAL` / `SERIAL` / `BIGSERIAL`.
+/// - `identity`: emits `GENERATED ALWAYS AS IDENTITY`.
+/// - `col_type`: explicit PostgreSQL column type override (e.g. `"varchar(255)"`, `"uuid"`, `"jsonb"`, `"timestamptz"`).
+/// - `default_sql`: explicit SQL `DEFAULT <expr>` literal or function (e.g. `"now()"`, `"'member'"`).
+/// - `references`: foreign key target `"table.column"` or `"schema.table.column"`.
+/// - `on_delete`: foreign key `ON DELETE` action (`"CASCADE"`, `"RESTRICT"`, `"SET NULL"`, `"SET DEFAULT"`, `"NO ACTION"`).
+/// - `on_update`: foreign key `ON UPDATE` action.
+/// - `check`: column-level `CHECK (<expr>)` constraint.
+pub struct TableAttrs {
+    pub name: str = "",
+    pub schema: str = "",
+    pub pk: bool = false,
+    pub column: str = "",
+    pub unique: bool = false,
+    pub serial: bool = false,
+    pub identity: bool = false,
+    pub col_type: str = "",
+    pub default_sql: str = "",
+    pub references: str = "",
+    pub on_delete: str = "",
+    pub on_update: str = "",
+    pub check: str = "",
+}
+
+/// Internal helper referenced by `@derive(spatter.pg.Table)` to build table-qualified columns.
+@inline
+pub fn spatter.pg.internal.derive_col<T>(
+    schema: Option<str>,
+    table: str,
+    col_name: str,
+) -> spatter.Column<Pg, T> from {} {
+    spatter.Column.from_parts<Pg, T>(schema, table, .None, col_name)
+}
+
+/// Internal helper referenced by `@derive(spatter.pg.Table)` to build alias-qualified columns.
+@inline
+pub fn spatter.pg.internal.derive_col_alias<T>(
+    schema: Option<str>,
+    table: str,
+    alias: str,
+    col_name: str,
+) -> spatter.Column<Pg, T> from {} {
+    spatter.Column.from_parts<Pg, T>(schema, table, .Some(alias.clone()), col_name)
+}
+
+/// Internal helper referenced by `@derive(spatter.pg.Table)` to build `TableRef<Pg>`.
+@inline
+pub fn spatter.pg.internal.derive_table_ref(
+    schema: Option<str>,
+    table: str,
+) -> spatter.TableRef<Pg> from {} {
+    spatter.TableRef.from_parts<Pg>(schema, table, .None)
+}
+
+/// Internal helper referenced by `@derive(spatter.pg.Table)` to build an aliased `TableRef<Pg>`.
+@inline
+pub fn spatter.pg.internal.derive_table_ref_alias(
+    schema: Option<str>,
+    table: str,
+    alias: str,
+) -> spatter.TableRef<Pg> from {} {
+    spatter.TableRef.from_parts<Pg>(schema, table, .Some(alias.clone()))
+}
+
+/// Internal helper referenced by `@derive(spatter.pg.Table)` for `drop_table_sql`.
+pub fn spatter.pg.internal.derive_drop_table_sql(
+    schema: Option<str>,
+    table: str,
+    opts: spatter.DropOptions,
+) -> str from {} {
+    let out = std.text.with_capacity(64)
+    out.push("DROP TABLE ")
+    if opts.if_exists { out.push("IF EXISTS ") }
+    if schema is .Some(sch) {
+        out.push(spatter.quote_double(sch))
+        out.push(".")
+    }
+    out.push(spatter.quote_double(table))
+    if opts.cascade { out.push(" CASCADE") }
+    out
+}
+
+/// PostgreSQL table trait derived via `@derive(spatter.pg.Table)`.
+@deriver(
+    spatter.pg.derive_table,
+    attrs: spatter.pg.TableAttrs,
+    outputs: [
+        "default",
+        "struct {T}.Cols",
+        "fn {T}.cols",
+        "fn {T}.as_alias",
+        "fn {T}.table",
+        "fn {T}.table_as",
+        "fn {T}.pk",
+        "fn {T}.table_name",
+        "fn {T}.schema_name",
+        "fn {T}.pk_column",
+        "fn {T}.column_names",
+        "fn {T}.create_table_sql",
+        "fn {T}.drop_table_sql",
+        "fn {T}.to_values",
+        "impl spatter.TableMeta for {T}",
+        "impl sql.Row for {T}",
+    ],
+    uses: [
+        spatter.pg.Pg,
+        spatter.Column,
+        spatter.TableRef,
+        spatter.Assignment,
+        spatter.DropOptions,
+        spatter.TableMeta,
+        spatter.pg.internal.derive_col,
+        spatter.pg.internal.derive_col_alias,
+        spatter.pg.internal.derive_table_ref,
+        spatter.pg.internal.derive_table_ref_alias,
+        spatter.pg.internal.derive_drop_table_sql,
+        spatter.internal.assign_val,
+        sql.Row,
+        sql.internal.decode_at,
+        std.Option,
+        std.Vec,
+    ],
+)
+pub trait Table {
+    fn pg_table() -> spatter.TableRef<Pg> from {}
+    fn pg_create_table_sql() -> str from {}
+    fn pg_drop_table_sql(opts: spatter.DropOptions) -> str from {}
+}

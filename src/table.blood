@@ -1,0 +1,351 @@
+/// Core typed table references, phantom-typed columns, projections, assignments, and ordering.
+namespace spatter
+
+/// Base dialect-agnostic table metadata trait.
+///
+/// Implemented automatically by dialect-specific derives such as `@derive(spatter.pg.Table)`
+/// (and future `@derive(spatter.mysql.Table)` / `@derive(spatter.sqlite.Table)`).
+pub trait TableMeta {
+    fn table_name() -> str from {}
+    fn schema_name() -> Option<str> from {}
+    fn column_names() -> Vec<str> from {}
+    fn pk_column() -> str from {}
+}
+
+/// Dialect-tagged reference to a SQL table, with optional schema qualifier and alias.
+@derive(Eq, Show)
+pub struct TableRef<D> {
+    pub schema: Option<str> = .None,
+    pub name: str,
+    pub alias: Option<str> = .None,
+}
+
+/// Construct a `TableRef<D>` for `name`.
+pub fn TableRef.new<D>(name: str) -> TableRef<D> from {} {
+    TableRef { schema: .None, name: name.clone(), alias: .None }
+}
+
+/// Construct a schema-qualified `TableRef<D>` (`"schema"."name"`).
+pub fn TableRef.with_schema<D: SupportsSchemaQualifier>(schema: str, name: str) -> TableRef<D> from {} {
+    TableRef { schema: .Some(schema.clone()), name: name.clone(), alias: .None }
+}
+
+/// Construct a `TableRef<D>` with an optional schema qualifier (used by internal derives).
+pub fn TableRef.from_parts<D>(schema: Option<str>, name: str, alias: Option<str>) -> TableRef<D> from {} {
+    TableRef { schema: schema.clone(), name: name.clone(), alias: alias.clone() }
+}
+
+/// Attach a SQL table alias (`FROM "users" AS "u"`).
+pub fn TableRef.as_alias<D>(t: TableRef<D>, alias: str) -> TableRef<D> from {} {
+    TableRef { schema: t.schema.clone(), name: t.name.clone(), alias: .Some(alias.clone()) }
+}
+
+/// Effective qualifier used when referencing columns of `t` (alias if set, otherwise table name).
+pub fn TableRef.qualifier<D>(t: TableRef<D>) -> str from {} {
+    match t.alias {
+        .Some(a) => a.clone(),
+        .None => t.name.clone(),
+    }
+}
+
+/// Render `t` into `frag` as `["schema".]"table" [AS "alias"]`.
+pub fn TableRef.write_to<D>(t: TableRef<D>, mut frag: SqlFragment) from {} {
+    if t.schema is .Some(sch) {
+        frag.push_ident(sch)
+        frag.push_lit(".")
+    }
+    frag.push_ident(t.name)
+    if t.alias is .Some(a) {
+        frag.push_lit(" AS ")
+        frag.push_ident(a)
+    }
+}
+
+/// Phantom-typed handle to a single SQL column belonging to dialect `D` with Blood value type `T`.
+///
+/// The phantom type parameters `D` and `T` enforce at compile time that:
+/// - columns from different dialects cannot be mixed in the same query, and
+/// - predicates (`eq`, `gt`, `in_array`, `set`, `eq_col`) match the column's exact Blood type.
+@derive(Eq, Show)
+pub struct Column<D, T> {
+    pub schema: Option<str> = .None,
+    pub table: str,
+    pub alias: Option<str> = .None,
+    pub name: str,
+}
+
+/// Construct a typed `Column<D, T>` for `(table, name)`.
+pub fn Column.new<D, T>(table: str, name: str) -> Column<D, T> from {} {
+    Column { schema: .None, table: table.clone(), alias: .None, name: name.clone() }
+}
+
+/// Construct a typed `Column<D, T>` with optional schema and table alias.
+pub fn Column.from_parts<D, T>(
+    schema: Option<str>,
+    table: str,
+    alias: Option<str>,
+    name: str,
+) -> Column<D, T> from {} {
+    Column {
+        schema: schema.clone(),
+        table: table.clone(),
+        alias: alias.clone(),
+        name: name.clone(),
+    }
+}
+
+/// Rebind `col` to an aliased table reference (e.g. for self-joins: `users.id.on_alias("u2")`).
+pub fn Column.on_alias<D, T>(col: Column<D, T>, alias: str) -> Column<D, T> from {} {
+    Column {
+        schema: col.schema.clone(),
+        table: col.table.clone(),
+        alias: .Some(alias.clone()),
+        name: col.name.clone(),
+    }
+}
+
+/// Unquoted SQL column name.
+pub fn Column.col_name<D, T>(col: Column<D, T>) -> str from {} {
+    col.name.clone()
+}
+
+/// Unquoted SQL table name.
+pub fn Column.table_name<D, T>(col: Column<D, T>) -> str from {} {
+    col.table.clone()
+}
+
+/// Render `col` as a qualified reference (`"alias"."col"` or `"table"."col"`) into `frag`.
+pub fn Column.write_qualified<D, T>(col: Column<D, T>, mut frag: SqlFragment) from {} {
+    let qual = match col.alias {
+        .Some(a) => a,
+        .None => col.table,
+    }
+    frag.push_qualified_ident(qual, col.name)
+}
+
+/// Render `col` as an unqualified identifier (`"col"`) into `frag` (used in `INSERT`/`UPDATE SET`).
+pub fn Column.write_unqualified<D, T>(col: Column<D, T>, mut frag: SqlFragment) from {} {
+    frag.push_ident(col.name)
+}
+
+/// An item in a `SELECT`, `GROUP BY`, `DISTINCT ON`, or `RETURNING` list.
+@derive(Eq, Show)
+pub struct SelectItem<D> {
+    priv frag: SqlFragment,
+    priv alias: Option<str>,
+}
+
+/// Project a typed `Column<D, T>` as a `SelectItem<D>`.
+pub fn select_col<D, T>(col: Column<D, T>) -> SelectItem<D> from {} {
+    let f = SqlFragment.empty()
+    col.write_qualified(mut f)
+    SelectItem { frag: move f, alias: .None }
+}
+
+/// Project a typed `Column<D, T>` with an output alias (`"t"."col" AS "alias"`).
+pub fn select_col_as<D, T>(col: Column<D, T>, alias: str) -> SelectItem<D> from {} {
+    let f = SqlFragment.empty()
+    col.write_qualified(mut f)
+    SelectItem { frag: move f, alias: .Some(alias.clone()) }
+}
+
+/// Project a wildcard (`"table".*` or `*` when `table` is empty).
+pub fn select_star<D>(table: Option<str>) -> SelectItem<D> from {} {
+    let f = SqlFragment.empty()
+    if table is .Some(t) {
+        f.push_ident(t)
+        f.push_lit(".*")
+    } else {
+        f.push_lit("*")
+    }
+    SelectItem { frag: move f, alias: .None }
+}
+
+/// Attach an output alias (`AS "alias"`) to a `SelectItem<D>`.
+pub fn SelectItem.as_alias<D>(move item: SelectItem<D>, alias: str) -> SelectItem<D> from {} {
+    let SelectItem { frag, alias: _ } = move item
+    SelectItem { frag, alias: .Some(alias.clone()) }
+}
+
+/// Render a `SelectItem<D>` into `out`.
+pub fn SelectItem.write_to<D>(item: SelectItem<D>, mut out: SqlFragment) from {} {
+    out.push_fragment(item.frag)
+    if item.alias is .Some(a) {
+        out.push_lit(" AS ")
+        out.push_ident(a)
+    }
+}
+
+/// Convenient method on `Column<D, T>` to convert into a `SelectItem<D>`.
+pub fn Column.select<D, T>(col: Column<D, T>) -> SelectItem<D> from {} {
+    select_col(col)
+}
+
+/// Convenient method on `Column<D, T>` to convert into an aliased `SelectItem<D>`.
+pub fn Column.select_as<D, T>(col: Column<D, T>, alias: str) -> SelectItem<D> from {} {
+    select_col_as(col, alias)
+}
+
+/// A column assignment (`"col" = <expr>`, `"col" = NULL`, or `"col" = DEFAULT`) used in
+/// `INSERT`, `UPDATE`, and `ON CONFLICT DO UPDATE`.
+@derive(Eq, Show)
+pub enum AssignValue {
+    /// Bound SQL value parameter.
+    Val(sql.Val),
+    /// Explicit SQL `NULL` (no bound parameter).
+    Null,
+    /// Explicit SQL `DEFAULT` (no bound parameter).
+    Default,
+    /// Arbitrary SQL expression fragment (e.g. `"count" + $1` or `EXCLUDED."email"`).
+    Expr(SqlFragment),
+}
+
+/// One typed column assignment bound to dialect `D`.
+@derive(Eq, Show)
+pub struct Assignment<D> {
+    pub col: str,
+    pub value: AssignValue,
+    priv err: Option<sql.Error>,
+}
+
+/// Create a type-checked column assignment binding `val: T` to `col: Column<D, T>`.
+pub fn set<D, T: sql.ToVal>(col: Column<D, T>, val: T) -> Assignment<D> from {} {
+    if !is_valid_ident(col.name) {
+        return Assignment { col: col.name.clone(), value: .Null, err: .Some(sql.Error.Usage) }
+    }
+    match (try sql.ToVal.to_val(val)) {
+        .Ok(v) => Assignment { col: col.name.clone(), value: .Val(move v), err: .None },
+        .Err(e) => Assignment { col: col.name.clone(), value: .Null, err: .Some(e) },
+    }
+}
+
+/// Create a column assignment setting a nullable `Column<D, Option<T>>` to SQL `NULL`.
+pub fn set_null<D, T>(col: Column<D, Option<T>>) -> Assignment<D> from {} {
+    let err: Option<sql.Error> = if is_valid_ident(col.name) { .None } else { .Some(sql.Error.Usage) }
+    Assignment { col: col.name.clone(), value: .Null, err }
+}
+
+/// Create a column assignment setting `col` to SQL `DEFAULT`.
+pub fn set_default<D, T>(col: Column<D, T>) -> Assignment<D> from {} {
+    let err: Option<sql.Error> = if is_valid_ident(col.name) { .None } else { .Some(sql.Error.Usage) }
+    Assignment { col: col.name.clone(), value: .Default, err }
+}
+
+/// Create a column assignment setting `col` to `EXCLUDED."col"` (for `ON CONFLICT DO UPDATE`).
+pub fn set_excluded<D, T>(col: Column<D, T>) -> Assignment<D> from {} {
+    let f = SqlFragment.empty()
+    f.push_lit("EXCLUDED.")
+    f.push_ident(col.name)
+    let err: Option<sql.Error> = if is_valid_ident(col.name) { .None } else { .Some(sql.Error.Usage) }
+    Assignment { col: col.name.clone(), value: .Expr(move f), err }
+}
+
+/// Construct an `Assignment<D>` inside `namespace spatter` (used by `spatter.internal.assign_val` and `set_expr`).
+priv fn make_assignment<D>(col: str, move value: AssignValue, err: Option<sql.Error>) -> Assignment<D> from {} {
+    Assignment { col: col.clone(), value, err }
+}
+
+/// Inspect any deferred error on `a`.
+priv fn assignment_err<D>(a: Assignment<D>) -> Option<sql.Error> from {} {
+    a.err
+}
+
+/// Internal constructor used by `@derive(spatter.pg.Table)` `to_values` expansions.
+pub fn spatter.internal.assign_val<D, T: sql.ToVal>(col_name: str, val: T) -> Assignment<D> from {} {
+    if !is_valid_ident(col_name) {
+        return make_assignment<D>(col_name.clone(), .Null, .Some(sql.Error.Usage))
+    }
+    match (try sql.ToVal.to_val(val)) {
+        .Ok(v) => make_assignment<D>(col_name.clone(), .Val(move v), .None),
+        .Err(e) => make_assignment<D>(col_name.clone(), .Null, .Some(e)),
+    }
+}
+
+/// Sort direction for `ORDER BY`.
+@derive(Copy, Eq, Show)
+pub enum Dir {
+    Asc,
+    Desc,
+}
+
+/// Optional `NULLS FIRST` / `NULLS LAST` modifier for `ORDER BY`.
+@derive(Copy, Eq, Show)
+pub enum NullsOrder {
+    Default,
+    First,
+    Last,
+}
+
+/// One typed `ORDER BY` item bound to dialect `D`.
+@derive(Eq, Show)
+pub struct OrderBy<D> {
+    priv frag: SqlFragment,
+    pub dir: Dir,
+    pub nulls: NullsOrder,
+}
+
+/// Order ascending by `col`.
+pub fn asc<D, T>(col: Column<D, T>) -> OrderBy<D> from {} {
+    let f = SqlFragment.empty()
+    col.write_qualified(mut f)
+    OrderBy { frag: move f, dir: .Asc, nulls: .Default }
+}
+
+/// Order descending by `col`.
+pub fn desc<D, T>(col: Column<D, T>) -> OrderBy<D> from {} {
+    let f = SqlFragment.empty()
+    col.write_qualified(mut f)
+    OrderBy { frag: move f, dir: .Desc, nulls: .Default }
+}
+
+/// Order ascending with explicit `NULLS FIRST` (requires `D: SupportsNullsOrder`).
+pub fn asc_nulls_first<D: SupportsNullsOrder, T>(col: Column<D, T>) -> OrderBy<D> from {} {
+    let f = SqlFragment.empty()
+    col.write_qualified(mut f)
+    OrderBy { frag: move f, dir: .Asc, nulls: .First }
+}
+
+/// Order ascending with explicit `NULLS LAST` (requires `D: SupportsNullsOrder`).
+pub fn asc_nulls_last<D: SupportsNullsOrder, T>(col: Column<D, T>) -> OrderBy<D> from {} {
+    let f = SqlFragment.empty()
+    col.write_qualified(mut f)
+    OrderBy { frag: move f, dir: .Asc, nulls: .Last }
+}
+
+/// Order descending with explicit `NULLS FIRST` (requires `D: SupportsNullsOrder`).
+pub fn desc_nulls_first<D: SupportsNullsOrder, T>(col: Column<D, T>) -> OrderBy<D> from {} {
+    let f = SqlFragment.empty()
+    col.write_qualified(mut f)
+    OrderBy { frag: move f, dir: .Desc, nulls: .First }
+}
+
+/// Order descending with explicit `NULLS LAST` (requires `D: SupportsNullsOrder`).
+pub fn desc_nulls_last<D: SupportsNullsOrder, T>(col: Column<D, T>) -> OrderBy<D> from {} {
+    let f = SqlFragment.empty()
+    col.write_qualified(mut f)
+    OrderBy { frag: move f, dir: .Desc, nulls: .Last }
+}
+
+/// Fluent method on `Column<D, T>` for ascending order.
+pub fn Column.asc<D, T>(col: Column<D, T>) -> OrderBy<D> from {} {
+    spatter.asc(col)
+}
+
+/// Fluent method on `Column<D, T>` for descending order.
+pub fn Column.desc<D, T>(col: Column<D, T>) -> OrderBy<D> from {} {
+    spatter.desc(col)
+}
+
+/// Render an `OrderBy<D>` item into `out`.
+pub fn OrderBy.write_to<D>(item: OrderBy<D>, mut out: SqlFragment) from {} {
+    out.push_fragment(item.frag)
+    match item.dir {
+        .Asc => out.push_lit(" ASC"),
+        .Desc => out.push_lit(" DESC"),
+    }
+    match item.nulls {
+        .Default => {},
+        .First => out.push_lit(" NULLS FIRST"),
+        .Last => out.push_lit(" NULLS LAST"),
+    }
+}

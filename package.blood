@@ -1,0 +1,12 @@
+/// Spatter: a Drizzle-like type-safe SQL query builder and schema toolkit for Blood.
+/// Built on Blood's `sql` service interface, starting with PostgreSQL (`spatter.pg`)
+/// and structured around dialect capability traits for MySQL and SQLite support.
+Package {
+    name: "spatter"
+    version: "0.1.0"
+    caps: [.Clock]
+    test_caps: [.Clock]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

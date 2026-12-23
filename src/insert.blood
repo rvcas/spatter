@@ -1,0 +1,529 @@
+/// Fluent, dialect-parameterized `INSERT` query builder (`Insert<D, T>`).
+///
+/// Supports single-row `.set(col, val)` / `.values([...])`, multi-row `.values_many([...])`,
+/// `DEFAULT VALUES`, PostgreSQL/SQLite `ON CONFLICT ... DO NOTHING / DO UPDATE` (gated on
+/// `D: SupportsOnConflict`), future MySQL `ON DUPLICATE KEY UPDATE` (gated on
+/// `D: SupportsOnDuplicateKey`), and `RETURNING` (gated on `D: SupportsReturning`).
+namespace spatter
+
+/// Conflict resolution clause for `INSERT`.
+@derive(Eq, Show)
+priv enum ConflictClause<D> {
+    None,
+    DoNothing { target: Vec<str> },
+    DoUpdate {
+        target: Vec<str>,
+        target_where: Option<SqlFragment>,
+        sets: Vec<Assignment<D>>,
+        update_where: Option<SqlFragment>,
+    },
+    OnDuplicateKeyUpdate {
+        sets: Vec<Assignment<D>>,
+    },
+}
+
+/// Returning clause shared by `INSERT`, `UPDATE`, and `DELETE`.
+@derive(Eq, Show)
+pub enum ReturningClause<D> {
+    None,
+    All,
+    Cols(Vec<SelectItem<D>>),
+}
+
+/// Write a `ReturningClause<D>` into `f`.
+priv fn write_returning<D>(ret: ReturningClause<D>, mut f: SqlFragment) from {} {
+    match ret {
+        .None => {},
+        .All => f.push_lit(" RETURNING *"),
+        .Cols(items) => {
+            if items.is_empty() {
+                f.record_error(sql.Error.Usage)
+                return
+            }
+            f.push_lit(" RETURNING ")
+            for i in 0..items.len() {
+                if i > 0 { f.push_lit(", ") }
+                items[i].write_to(mut f)
+            }
+        },
+    }
+}
+
+/// Fluent, compile-time typed `INSERT` builder targeting table `T` on dialect `D`.
+@derive(Eq, Show)
+pub struct Insert<D, T> {
+    priv table: TableRef<D>,
+    priv table_cols: Vec<str>,
+    priv rows: Vec<Vec<Assignment<D>>>,
+    priv current_row: Vec<Assignment<D>>,
+    priv default_values: bool,
+    priv conflict: ConflictClause<D>,
+    priv returning: ReturningClause<D>,
+    priv err: Option<sql.Error>,
+}
+
+/// Start an `INSERT INTO` targeting `T`'s table.
+pub fn insert_into<D, T: TableMeta>() -> Insert<D, T> from {} {
+    Insert {
+        table: TableRef.from_parts<D>(T.schema_name(), T.table_name(), .None),
+        table_cols: T.column_names(),
+        rows: [],
+        current_row: [],
+        default_values: false,
+        conflict: .None,
+        returning: .None,
+        err: .None,
+    }
+}
+
+/// Start an `INSERT INTO` targeting an explicit `TableRef<D>` (for programmatic schemas).
+pub fn insert_table<D, T>(table: TableRef<D>) -> Insert<D, T> from {} {
+    Insert {
+        table: table.clone(),
+        table_cols: [],
+        rows: [],
+        current_row: [],
+        default_values: false,
+        conflict: .None,
+        returning: .None,
+        err: .None,
+    }
+}
+
+/// Add a type-checked column value to the current `INSERT` row.
+pub fn Insert.set<D, T, V: sql.ToVal>(move ins: Insert<D, T>, col: Column<D, V>, val: V) -> Insert<D, T> from {} {
+    let out = move ins
+    let a = spatter.set(col, val)
+    if assignment_err(a) is .Some(e) && out.err is .None {
+        out.err = .Some(e)
+    }
+    out.current_row.push(move a)
+    out
+}
+
+/// Add an explicit `NULL` for a nullable `Column<D, Option<V>>` in the current `INSERT` row.
+pub fn Insert.set_null<D, T, V>(move ins: Insert<D, T>, col: Column<D, Option<V>>) -> Insert<D, T> from {} {
+    let out = move ins
+    let a = spatter.set_null(col)
+    if assignment_err(a) is .Some(e) && out.err is .None {
+        out.err = .Some(e)
+    }
+    out.current_row.push(move a)
+    out
+}
+
+/// Add an explicit `DEFAULT` for `col` in the current `INSERT` row.
+pub fn Insert.set_default<D, T, V>(move ins: Insert<D, T>, col: Column<D, V>) -> Insert<D, T> from {} {
+    let out = move ins
+    let a = spatter.set_default(col)
+    if assignment_err(a) is .Some(e) && out.err is .None {
+        out.err = .Some(e)
+    }
+    out.current_row.push(move a)
+    out
+}
+
+/// Add an `Assignment<D>` to the current `INSERT` row (useful with `spatter.set(...)`).
+pub fn Insert.value<D, T>(move ins: Insert<D, T>, a: Assignment<D>) -> Insert<D, T> from {} {
+    let out = move ins
+    if assignment_err(a) is .Some(e) && out.err is .None {
+        out.err = .Some(e)
+    }
+    out.current_row.push(a.clone())
+    out
+}
+
+/// Append a full row of `Assignment<D>` items (for single- or multi-row inserts).
+pub fn Insert.values<D, T>(move ins: Insert<D, T>, row: [Assignment<D>]) -> Insert<D, T> from {} {
+    let out = move ins
+    if row.len() == 0 {
+        if out.err is .None { out.err = .Some(sql.Error.Usage) }
+        return out
+    }
+    let cloned: Vec<Assignment<D>> = Vec.with_capacity<Assignment<D>>(row.len())
+    for i in 0..row.len() {
+        if assignment_err(row[i]) is .Some(e) && out.err is .None {
+            out.err = .Some(e)
+        }
+        cloned.push(row[i].clone())
+    }
+    out.rows.push(move cloned)
+    out
+}
+
+/// Append multiple rows of `Assignment<D>` items (every row must match the first row's columns).
+pub fn Insert.values_many<D, T>(move ins: Insert<D, T>, batch: [Vec<Assignment<D>>]) -> Insert<D, T> from {} {
+    let out = move ins
+    if batch.len() == 0 {
+        if out.err is .None { out.err = .Some(sql.Error.Usage) }
+        return out
+    }
+    for r in 0..batch.len() {
+        let row = batch[r]
+        if row.is_empty() {
+            if out.err is .None { out.err = .Some(sql.Error.Usage) }
+            return out
+        }
+        let cloned: Vec<Assignment<D>> = Vec.with_capacity<Assignment<D>>(row.len())
+        for i in 0..row.len() {
+            if assignment_err(row[i]) is .Some(e) && out.err is .None {
+                out.err = .Some(e)
+            }
+            cloned.push(row[i].clone())
+        }
+        out.rows.push(move cloned)
+    }
+    out
+}
+
+/// Emit `INSERT INTO "table" DEFAULT VALUES`.
+pub fn Insert.default_values<D, T>(move ins: Insert<D, T>) -> Insert<D, T> from {} {
+    let out = move ins
+    out.default_values = true
+    out
+}
+
+/// Append `ON CONFLICT DO NOTHING` (compile-time gated to `D: SupportsOnConflict`).
+pub fn Insert.on_conflict_do_nothing<D: SupportsOnConflict, T>(move ins: Insert<D, T>) -> Insert<D, T> from {} {
+    let out = move ins
+    out.conflict = .DoNothing { target: [] }
+    out
+}
+
+/// Append `ON CONFLICT ("c1", ...) DO NOTHING` (compile-time gated to `D: SupportsOnConflict`).
+pub fn Insert.on_conflict_target_do_nothing<D: SupportsOnConflict, T>(
+    move ins: Insert<D, T>,
+    target_cols: [str],
+) -> Insert<D, T> from {} {
+    let out = move ins
+    if target_cols.len() == 0 {
+        if out.err is .None { out.err = .Some(sql.Error.Usage) }
+        return out
+    }
+    let cols: Vec<str> = Vec.with_capacity<str>(target_cols.len())
+    for i in 0..target_cols.len() {
+        if !is_valid_ident(target_cols[i]) && out.err is .None {
+            out.err = .Some(sql.Error.Usage)
+        }
+        cols.push(target_cols[i].clone())
+    }
+    out.conflict = .DoNothing { target: move cols }
+    out
+}
+
+/// Append `ON CONFLICT ("c1", ...) DO UPDATE SET ...` (compile-time gated to `D: SupportsOnConflict`).
+pub fn Insert.on_conflict_do_update<D: SupportsOnConflict, T>(
+    move ins: Insert<D, T>,
+    target_cols: [str],
+    sets: [Assignment<D>],
+) -> Insert<D, T> from {} {
+    let out = move ins
+    if target_cols.len() == 0 || sets.len() == 0 {
+        if out.err is .None { out.err = .Some(sql.Error.Usage) }
+        return out
+    }
+    let cols: Vec<str> = Vec.with_capacity<str>(target_cols.len())
+    for i in 0..target_cols.len() {
+        if !is_valid_ident(target_cols[i]) && out.err is .None {
+            out.err = .Some(sql.Error.Usage)
+        }
+        cols.push(target_cols[i].clone())
+    }
+    let cloned_sets: Vec<Assignment<D>> = Vec.with_capacity<Assignment<D>>(sets.len())
+    for i in 0..sets.len() {
+        if assignment_err(sets[i]) is .Some(e) && out.err is .None {
+            out.err = .Some(e)
+        }
+        cloned_sets.push(sets[i].clone())
+    }
+    out.conflict = .DoUpdate {
+        target: move cols,
+        target_where: .None,
+        sets: move cloned_sets,
+        update_where: .None,
+    }
+    out
+}
+
+/// Append `ON CONFLICT ("c1", ...) DO UPDATE SET ... WHERE <cond>` (requires `D: SupportsOnConflict`).
+pub fn Insert.on_conflict_do_update_where<D: SupportsOnConflict, T>(
+    move ins: Insert<D, T>,
+    target_cols: [str],
+    sets: [Assignment<D>],
+    cond: Expr<D, bool>,
+) -> Insert<D, T> from {} {
+    let out = ins.on_conflict_do_update(target_cols, sets)
+    match move out.conflict {
+        .DoUpdate { target, target_where, sets: s, update_where: _ } => {
+            out.conflict = .DoUpdate {
+                target,
+                target_where,
+                sets: s,
+                update_where: .Some(expr_frag(cond)),
+            }
+        },
+        other => { out.conflict = move other },
+    }
+    out
+}
+
+/// Append MySQL-style `ON DUPLICATE KEY UPDATE ...` (compile-time gated to `D: SupportsOnDuplicateKey`).
+pub fn Insert.on_duplicate_key_update<D: SupportsOnDuplicateKey, T>(
+    move ins: Insert<D, T>,
+    sets: [Assignment<D>],
+) -> Insert<D, T> from {} {
+    let out = move ins
+    if sets.len() == 0 {
+        if out.err is .None { out.err = .Some(sql.Error.Usage) }
+        return out
+    }
+    let cloned: Vec<Assignment<D>> = Vec.with_capacity<Assignment<D>>(sets.len())
+    for i in 0..sets.len() {
+        if assignment_err(sets[i]) is .Some(e) && out.err is .None {
+            out.err = .Some(e)
+        }
+        cloned.push(sets[i].clone())
+    }
+    out.conflict = .OnDuplicateKeyUpdate { sets: move cloned }
+    out
+}
+
+/// Append `RETURNING` for all columns of `T` (or `RETURNING *` if `table_cols` is empty).
+/// Compile-time gated to `D: SupportsReturning` (PostgreSQL, SQLite; rejected on MySQL).
+pub fn Insert.returning_all<D: SupportsReturning, T>(move ins: Insert<D, T>) -> Insert<D, T> from {} {
+    let out = move ins
+    if out.table_cols.is_empty() {
+        out.returning = .All
+    } else {
+        let items: Vec<SelectItem<D>> = Vec.with_capacity<SelectItem<D>>(out.table_cols.len())
+        for i in 0..out.table_cols.len() {
+            items.push(SelectItem { frag: SqlFragment.ident(out.table_cols[i]), alias: .None })
+        }
+        out.returning = .Cols(move items)
+    }
+    out
+}
+
+/// Append `RETURNING <cols...>` (compile-time gated to `D: SupportsReturning`).
+pub fn Insert.returning_cols<D: SupportsReturning, T>(move ins: Insert<D, T>, cols: [SelectItem<D>]) -> Insert<D, T> from {} {
+    let out = move ins
+    if cols.len() == 0 {
+        if out.err is .None { out.err = .Some(sql.Error.Usage) }
+        return out
+    }
+    let items: Vec<SelectItem<D>> = Vec.with_capacity<SelectItem<D>>(cols.len())
+    for i in 0..cols.len() {
+        items.push(cols[i].clone())
+    }
+    out.returning = .Cols(move items)
+    out
+}
+
+/// Helper to write an `AssignValue` into a `SqlFragment`.
+priv fn write_assign_value(val: AssignValue, mut f: SqlFragment) from {} {
+    match val {
+        .Val(v) => f.push_param(v.clone()),
+        .Null => f.push_lit("NULL"),
+        .Default => f.push_lit("DEFAULT"),
+        .Expr(ef) => f.push_fragment(ef),
+    }
+}
+
+/// Assemble `ins` into a dialect-neutral `SqlFragment`.
+pub fn Insert.to_fragment<D, T>(ins: Insert<D, T>) -> SqlFragment from {} {
+    if ins.err is .Some(e) {
+        return SqlFragment.error(e)
+    }
+    let f = SqlFragment.lit("INSERT INTO ")
+    ins.table.write_to(mut f)
+
+    let all_rows: Vec<Vec<Assignment<D>>> = []
+    for i in 0..ins.rows.len() {
+        all_rows.push(ins.rows[i].clone())
+    }
+    if !ins.current_row.is_empty() {
+        all_rows.push(ins.current_row.clone())
+    }
+
+    if ins.default_values {
+        if !all_rows.is_empty() {
+            return SqlFragment.error(sql.Error.Usage)
+        }
+        f.push_lit(" DEFAULT VALUES")
+    } else {
+        if all_rows.is_empty() {
+            return SqlFragment.error(sql.Error.Usage)
+        }
+        let first_row = all_rows[0]
+        let col_count = first_row.len()
+        if col_count == 0 {
+            return SqlFragment.error(sql.Error.Usage)
+        }
+        // Validate no duplicate columns in first row.
+        for i in 0..col_count {
+            for prev in 0..i {
+                if first_row[prev].col == first_row[i].col {
+                    return SqlFragment.error(sql.Error.Usage)
+                }
+            }
+        }
+        // Validate all subsequent rows match exact column names & count.
+        for r in 1..all_rows.len() {
+            let row = all_rows[r]
+            if row.len() != col_count {
+                return SqlFragment.error(sql.Error.Usage)
+            }
+            for c in 0..col_count {
+                if row[c].col != first_row[c].col {
+                    return SqlFragment.error(sql.Error.Usage)
+                }
+            }
+        }
+
+        // Column list
+        f.push_lit(" (")
+        for c in 0..col_count {
+            if c > 0 { f.push_lit(", ") }
+            f.push_ident(first_row[c].col)
+        }
+        f.push_lit(") VALUES ")
+
+        // Value tuples
+        for r in 0..all_rows.len() {
+            if r > 0 { f.push_lit(", ") }
+            f.push_lit("(")
+            let row = all_rows[r]
+            for c in 0..col_count {
+                if c > 0 { f.push_lit(", ") }
+                if assignment_err(row[c]) is .Some(e) {
+                    return SqlFragment.error(e)
+                }
+                write_assign_value(row[c].value, mut f)
+            }
+            f.push_lit(")")
+        }
+    }
+
+    // Conflict / upsert clause
+    match ins.conflict {
+        .None => {},
+        .DoNothing { target } => {
+            f.push_lit(" ON CONFLICT")
+            if !target.is_empty() {
+                f.push_lit(" (")
+                for i in 0..target.len() {
+                    if i > 0 { f.push_lit(", ") }
+                    f.push_ident(target[i])
+                }
+                f.push_lit(")")
+            }
+            f.push_lit(" DO NOTHING")
+        },
+        .DoUpdate { target, target_where, sets, update_where } => {
+            f.push_lit(" ON CONFLICT (")
+            for i in 0..target.len() {
+                if i > 0 { f.push_lit(", ") }
+                f.push_ident(target[i])
+            }
+            f.push_lit(")")
+            if target_where is .Some(tw) {
+                f.push_lit(" WHERE ")
+                f.push_fragment(tw)
+            }
+            f.push_lit(" DO UPDATE SET ")
+            for i in 0..sets.len() {
+                if i > 0 { f.push_lit(", ") }
+                if assignment_err(sets[i]) is .Some(e) {
+                    return SqlFragment.error(e)
+                }
+                f.push_ident(sets[i].col)
+                f.push_lit(" = ")
+                write_assign_value(sets[i].value, mut f)
+            }
+            if update_where is .Some(uw) {
+                f.push_lit(" WHERE ")
+                f.push_fragment(uw)
+            }
+        },
+        .OnDuplicateKeyUpdate { sets } => {
+            f.push_lit(" ON DUPLICATE KEY UPDATE ")
+            for i in 0..sets.len() {
+                if i > 0 { f.push_lit(", ") }
+                if assignment_err(sets[i]) is .Some(e) {
+                    return SqlFragment.error(e)
+                }
+                f.push_ident(sets[i].col)
+                f.push_lit(" = ")
+                write_assign_value(sets[i].value, mut f)
+            }
+        },
+    }
+
+    // RETURNING
+    write_returning(ins.returning, mut f)
+
+    f
+}
+
+/// Render `ins` to dialect-native SQL and bound parameters.
+pub fn Insert.to_sql<D: Dialect, T>(ins: Insert<D, T>) -> BuiltQuery from {} fails { sql.Error } {
+    if ins.default_values && !D.supports_default_values() {
+        fail sql.Error.Usage
+    }
+    let frag = ins.to_fragment()
+    let w = SqlWriter.new()
+    w.fragment<D>(frag)?
+    w.finish()
+}
+
+/// Convert `ins` into a Blood `sql.Query`.
+pub fn Insert.to_query<D, T>(ins: Insert<D, T>) -> sql.Query from {} {
+    ins.to_fragment().to_query()
+}
+
+/// Execute `ins` and return the number of affected rows.
+pub fn Insert.exec<D: Dialect, T>(ins: Insert<D, T>) -> i64 needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let built = ins.to_sql()?
+    sql.exec(built.sql, built.params.view_of())?
+}
+
+/// Execute `ins` with `RETURNING` and decode the single returned row into `T`.
+pub fn Insert.returning_one<D: Dialect + SupportsReturning, T: sql.Row>(
+    ins: Insert<D, T>,
+) -> T needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let q = if ins.returning is .None { ins.clone().returning_all() } else { ins.clone() }
+    let built = q.to_sql()?
+    sql.returning_one<T>(built.sql, built.params.view_of())?
+}
+
+/// Execute `ins` with `RETURNING` and decode at most one returned row into `Option<T>`.
+pub fn Insert.returning_opt<D: Dialect + SupportsReturning, T: sql.Row>(
+    ins: Insert<D, T>,
+) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let q = if ins.returning is .None { ins.clone().returning_all() } else { ins.clone() }
+    let built = q.to_sql()?
+    sql.returning_opt<T>(built.sql, built.params.view_of())?
+}
+
+/// Execute `ins` with `RETURNING` and decode every returned row into `Vec<T>`.
+pub fn Insert.returning_rows<D: Dialect + SupportsReturning, T: sql.Row>(
+    ins: Insert<D, T>,
+) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let q = if ins.returning is .None { ins.clone().returning_all() } else { ins.clone() }
+    let built = q.to_sql()?
+    sql.returning_all<T>(built.sql, built.params.view_of())?
+}
+
+/// Execute `ins` with custom `RETURNING` columns decoded into a projection type `R`.
+pub fn Insert.returning_rows_as<D: Dialect + SupportsReturning, T, R: sql.Row>(
+    ins: Insert<D, T>,
+) -> Vec<R> needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let q = if ins.returning is .None { ins.clone().returning_all() } else { ins.clone() }
+    let built = q.to_sql()?
+    sql.returning_all<R>(built.sql, built.params.view_of())?
+}

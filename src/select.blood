@@ -1,0 +1,567 @@
+/// Fluent, dialect-parameterized `SELECT` query builder (`Select<D, T>`).
+///
+/// Supports CTEs (`WITH`), `DISTINCT`, PostgreSQL `DISTINCT ON`, typed `INNER`/`LEFT`/
+/// `RIGHT`/`FULL`/`CROSS` joins, composable `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`,
+/// `LIMIT`, `OFFSET`, row locking (`FOR UPDATE` / `FOR SHARE`), subqueries (`EXISTS`,
+/// `IN (SELECT ...)`), and direct execution through Blood's `sql.Db` service.
+namespace spatter
+
+/// Join kind for `SELECT` queries.
+@derive(Copy, Eq, Show)
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+}
+
+priv fn join_kind_sql(k: JoinKind) -> str from {} {
+    match k {
+        .Inner => " INNER JOIN ",
+        .Left => " LEFT JOIN ",
+        .Right => " RIGHT JOIN ",
+        .Full => " FULL OUTER JOIN ",
+        .Cross => " CROSS JOIN ",
+    }
+}
+
+/// One joined table clause inside a `Select<D, T>`.
+@derive(Eq, Show)
+priv struct JoinClause<D> {
+    priv kind: JoinKind,
+    priv table: TableRef<D>,
+    priv on: Option<SqlFragment>,
+}
+
+/// Row locking clause (`FOR UPDATE` / `FOR SHARE` with optional `NOWAIT` / `SKIP LOCKED`).
+@derive(Copy, Eq, Show)
+pub enum RowLock {
+    None,
+    Update,
+    UpdateNowait,
+    UpdateSkipLocked,
+    Share,
+    ShareNowait,
+    ShareSkipLocked,
+}
+
+priv fn row_lock_sql(lock: RowLock) -> str from {} {
+    match lock {
+        .None => "",
+        .Update => " FOR UPDATE",
+        .UpdateNowait => " FOR UPDATE NOWAIT",
+        .UpdateSkipLocked => " FOR UPDATE SKIP LOCKED",
+        .Share => " FOR SHARE",
+        .ShareNowait => " FOR SHARE NOWAIT",
+        .ShareSkipLocked => " FOR SHARE SKIP LOCKED",
+    }
+}
+
+/// One Common Table Expression (`WITH "name" AS (<query>)`) attached to a statement.
+@derive(Eq, Show)
+priv struct CteClause {
+    priv name: str,
+    priv recursive: bool,
+    priv body: SqlFragment,
+}
+
+/// Fluent, compile-time typed `SELECT` query builder returning rows of type `T` on dialect `D`.
+@derive(Eq, Show)
+pub struct Select<D, T> {
+    priv ctes: Vec<CteClause>,
+    priv distinct: bool,
+    priv distinct_on: Vec<SelectItem<D>>,
+    priv projections: Vec<SelectItem<D>>,
+    priv from: TableRef<D>,
+    priv joins: Vec<JoinClause<D>>,
+    priv wheres: Vec<SqlFragment>,
+    priv group_bys: Vec<SelectItem<D>>,
+    priv havings: Vec<SqlFragment>,
+    priv order_bys: Vec<OrderBy<D>>,
+    priv limit_val: Option<u64>,
+    priv offset_val: Option<u64>,
+    priv lock: RowLock,
+    priv err: Option<sql.Error>,
+}
+
+/// Start a `SELECT` projecting all columns of `T` (implementing `spatter.Table`) from `T`'s table.
+pub fn select_from<D, T: TableMeta>() -> Select<D, T> from {} {
+    let tname = T.table_name()
+    let sch = T.schema_name()
+    let cols = T.column_names()
+    let projs: Vec<SelectItem<D>> = Vec.with_capacity<SelectItem<D>>(cols.len())
+    for i in 0..cols.len() {
+        let f = SqlFragment.empty()
+        f.push_qualified_ident(tname, cols[i])
+        projs.push(SelectItem { frag: move f, alias: .None })
+    }
+    Select {
+        ctes: [],
+        distinct: false,
+        distinct_on: [],
+        projections: move projs,
+        from: TableRef.from_parts<D>(sch, tname, .None),
+        joins: [],
+        wheres: [],
+        group_bys: [],
+        havings: [],
+        order_bys: [],
+        limit_val: .None,
+        offset_val: .None,
+        lock: .None,
+        err: .None,
+    }
+}
+
+/// Start a `SELECT` projecting all columns of `T` from an aliased table reference (e.g. `"u"`).
+pub fn select_from_alias<D, T: TableMeta>(alias: str) -> Select<D, T> from {} {
+    let tname = T.table_name()
+    let sch = T.schema_name()
+    let cols = T.column_names()
+    let projs: Vec<SelectItem<D>> = Vec.with_capacity<SelectItem<D>>(cols.len())
+    for i in 0..cols.len() {
+        let f = SqlFragment.empty()
+        f.push_qualified_ident(alias, cols[i])
+        projs.push(SelectItem { frag: move f, alias: .None })
+    }
+    Select {
+        ctes: [],
+        distinct: false,
+        distinct_on: [],
+        projections: move projs,
+        from: TableRef.from_parts<D>(sch, tname, .Some(alias.clone())),
+        joins: [],
+        wheres: [],
+        group_bys: [],
+        havings: [],
+        order_bys: [],
+        limit_val: .None,
+        offset_val: .None,
+        lock: .None,
+        err: .None,
+    }
+}
+
+/// Start a `SELECT` with explicit projection items decoding into any row type `T` (e.g. a custom
+/// `@derive(sql.Row)` projection struct or joined DTO).
+pub fn select_cols<D, T>(from: TableRef<D>, cols: [SelectItem<D>]) -> Select<D, T> from {} {
+    let projs: Vec<SelectItem<D>> = Vec.with_capacity<SelectItem<D>>(cols.len())
+    for i in 0..cols.len() {
+        projs.push(cols[i].clone())
+    }
+    let err: Option<sql.Error> = if projs.is_empty() { .Some(sql.Error.Usage) } else { .None }
+    Select {
+        ctes: [],
+        distinct: false,
+        distinct_on: [],
+        projections: move projs,
+        from: from.clone(),
+        joins: [],
+        wheres: [],
+        group_bys: [],
+        havings: [],
+        order_bys: [],
+        limit_val: .None,
+        offset_val: .None,
+        lock: .None,
+        err,
+    }
+}
+
+/// Start a `SELECT` projecting a single typed scalar expression `Expr<D, T>` (such as `count_all()`).
+pub fn select_scalar<D, T>(from: TableRef<D>, expr: Expr<D, T>) -> Select<D, T> from {} {
+    Select {
+        ctes: [],
+        distinct: false,
+        distinct_on: [],
+        projections: [expr.select()],
+        from: from.clone(),
+        joins: [],
+        wheres: [],
+        group_bys: [],
+        havings: [],
+        order_bys: [],
+        limit_val: .None,
+        offset_val: .None,
+        lock: .None,
+        err: .None,
+    }
+}
+
+/// Attach a `WITH "name" AS (<subquery>)` Common Table Expression to `s`.
+pub fn Select.with_cte<D, T, U>(move s: Select<D, T>, name: str, sub: Select<D, U>) -> Select<D, T> from {} {
+    let out = move s
+    if !is_valid_ident(name) {
+        if out.err is .None { out.err = .Some(sql.Error.Usage) }
+        return out
+    }
+    let body = sub.to_fragment()
+    out.ctes.push(CteClause { name: name.clone(), recursive: false, body: move body })
+    out
+}
+
+/// Mark the query `SELECT DISTINCT`.
+pub fn Select.distinct<D, T>(move s: Select<D, T>) -> Select<D, T> from {} {
+    let out = move s
+    out.distinct = true
+    out
+}
+
+/// Mark the query `SELECT DISTINCT ON (...)` (compile-time gated to `D: SupportsDistinctOn`, e.g. PostgreSQL).
+pub fn Select.distinct_on<D: SupportsDistinctOn, T>(move s: Select<D, T>, cols: [SelectItem<D>]) -> Select<D, T> from {} {
+    let out = move s
+    if cols.len() == 0 {
+        if out.err is .None { out.err = .Some(sql.Error.Usage) }
+        return out
+    }
+    for i in 0..cols.len() {
+        out.distinct_on.push(cols[i].clone())
+    }
+    out
+}
+
+/// Append an `INNER JOIN <table> ON <cond>`.
+pub fn Select.inner_join<D, T>(move s: Select<D, T>, table: TableRef<D>, on: Expr<D, bool>) -> Select<D, T> from {} {
+    let out = move s
+    out.joins.push(JoinClause { kind: .Inner, table: table.clone(), on: .Some(expr_frag(on)) })
+    out
+}
+
+/// Append a `LEFT JOIN <table> ON <cond>`.
+pub fn Select.left_join<D, T>(move s: Select<D, T>, table: TableRef<D>, on: Expr<D, bool>) -> Select<D, T> from {} {
+    let out = move s
+    out.joins.push(JoinClause { kind: .Left, table: table.clone(), on: .Some(expr_frag(on)) })
+    out
+}
+
+/// Append a `RIGHT JOIN <table> ON <cond>`.
+pub fn Select.right_join<D, T>(move s: Select<D, T>, table: TableRef<D>, on: Expr<D, bool>) -> Select<D, T> from {} {
+    let out = move s
+    out.joins.push(JoinClause { kind: .Right, table: table.clone(), on: .Some(expr_frag(on)) })
+    out
+}
+
+/// Append a `FULL OUTER JOIN <table> ON <cond>`.
+pub fn Select.full_join<D, T>(move s: Select<D, T>, table: TableRef<D>, on: Expr<D, bool>) -> Select<D, T> from {} {
+    let out = move s
+    out.joins.push(JoinClause { kind: .Full, table: table.clone(), on: .Some(expr_frag(on)) })
+    out
+}
+
+/// Append a `CROSS JOIN <table>`.
+pub fn Select.cross_join<D, T>(move s: Select<D, T>, table: TableRef<D>) -> Select<D, T> from {} {
+    let out = move s
+    out.joins.push(JoinClause { kind: .Cross, table: table.clone(), on: .None })
+    out
+}
+
+/// Add a typed boolean predicate to `WHERE` (multiple calls compose with `AND`).
+pub fn Select.where_cond<D, T>(move s: Select<D, T>, cond: Expr<D, bool>) -> Select<D, T> from {} {
+    let out = move s
+    out.wheres.push(expr_frag(cond))
+    out
+}
+
+/// Add an optional boolean predicate to `WHERE` (no-op when `.None`).
+pub fn Select.where_opt<D, T>(move s: Select<D, T>, cond: Option<Expr<D, bool>>) -> Select<D, T> from {} {
+    let out = move s
+    if cond is .Some(c) {
+        out.wheres.push(expr_frag(c))
+    }
+    out
+}
+
+/// Append `GROUP BY` items.
+pub fn Select.group_by<D, T>(move s: Select<D, T>, cols: [SelectItem<D>]) -> Select<D, T> from {} {
+    let out = move s
+    for i in 0..cols.len() {
+        out.group_bys.push(cols[i].clone())
+    }
+    out
+}
+
+/// Add a `HAVING` predicate (multiple calls compose with `AND`).
+pub fn Select.having<D, T>(move s: Select<D, T>, cond: Expr<D, bool>) -> Select<D, T> from {} {
+    let out = move s
+    out.havings.push(expr_frag(cond))
+    out
+}
+
+/// Append one `ORDER BY` item.
+pub fn Select.order<D, T>(move s: Select<D, T>, item: OrderBy<D>) -> Select<D, T> from {} {
+    let out = move s
+    out.order_bys.push(item.clone())
+    out
+}
+
+/// Append multiple `ORDER BY` items.
+pub fn Select.order_by<D, T>(move s: Select<D, T>, items: [OrderBy<D>]) -> Select<D, T> from {} {
+    let out = move s
+    for i in 0..items.len() {
+        out.order_bys.push(items[i].clone())
+    }
+    out
+}
+
+/// Set `LIMIT n`.
+pub fn Select.limit<D, T>(move s: Select<D, T>, n: u64) -> Select<D, T> from {} {
+    let out = move s
+    out.limit_val = .Some(n)
+    out
+}
+
+/// Set `OFFSET n`.
+pub fn Select.offset<D, T>(move s: Select<D, T>, n: u64) -> Select<D, T> from {} {
+    let out = move s
+    out.offset_val = .Some(n)
+    out
+}
+
+/// Append `FOR UPDATE` (compile-time gated to `D: SupportsRowLock`, e.g. PostgreSQL/MySQL).
+pub fn Select.for_update<D: SupportsRowLock, T>(move s: Select<D, T>) -> Select<D, T> from {} {
+    let out = move s
+    out.lock = .Update
+    out
+}
+
+/// Append `FOR UPDATE NOWAIT` (compile-time gated to `D: SupportsRowLock`).
+pub fn Select.for_update_nowait<D: SupportsRowLock, T>(move s: Select<D, T>) -> Select<D, T> from {} {
+    let out = move s
+    out.lock = .UpdateNowait
+    out
+}
+
+/// Append `FOR UPDATE SKIP LOCKED` (compile-time gated to `D: SupportsRowLock`).
+pub fn Select.for_update_skip_locked<D: SupportsRowLock, T>(move s: Select<D, T>) -> Select<D, T> from {} {
+    let out = move s
+    out.lock = .UpdateSkipLocked
+    out
+}
+
+/// Append `FOR SHARE` (compile-time gated to `D: SupportsRowLock`).
+pub fn Select.for_share<D: SupportsRowLock, T>(move s: Select<D, T>) -> Select<D, T> from {} {
+    let out = move s
+    out.lock = .Share
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Subquery predicates (EXISTS, NOT EXISTS, IN subquery)
+// ---------------------------------------------------------------------------
+
+/// `EXISTS (SELECT ...)`
+pub fn exists<D, T>(sub: Select<D, T>) -> Expr<D, bool> from {} {
+    let f = SqlFragment.lit("EXISTS (")
+    f.push_fragment(sub.to_fragment())
+    f.push_lit(")")
+    expr_from_frag<D, bool>(move f)
+}
+
+/// `NOT EXISTS (SELECT ...)`
+pub fn not_exists<D, T>(sub: Select<D, T>) -> Expr<D, bool> from {} {
+    let f = SqlFragment.lit("NOT EXISTS (")
+    f.push_fragment(sub.to_fragment())
+    f.push_lit(")")
+    expr_from_frag<D, bool>(move f)
+}
+
+/// `"t"."col" IN (SELECT ...)` where the subquery projects a scalar of matching type `T`.
+pub fn in_subquery<D, T>(col: Column<D, T>, sub: Select<D, T>) -> Expr<D, bool> from {} {
+    let f = SqlFragment.empty()
+    col.write_qualified(mut f)
+    f.push_lit(" IN (")
+    f.push_fragment(sub.to_fragment())
+    f.push_lit(")")
+    expr_from_frag<D, bool>(move f)
+}
+
+/// `"t"."col" NOT IN (SELECT ...)` where the subquery projects a scalar of matching type `T`.
+pub fn not_in_subquery<D, T>(col: Column<D, T>, sub: Select<D, T>) -> Expr<D, bool> from {} {
+    let f = SqlFragment.empty()
+    col.write_qualified(mut f)
+    f.push_lit(" NOT IN (")
+    f.push_fragment(sub.to_fragment())
+    f.push_lit(")")
+    expr_from_frag<D, bool>(move f)
+}
+
+// ---------------------------------------------------------------------------
+// Fragment assembly, SQL rendering, and execution
+// ---------------------------------------------------------------------------
+
+/// Assemble `s` into a dialect-neutral `SqlFragment`.
+pub fn Select.to_fragment<D, T>(s: Select<D, T>) -> SqlFragment from {} {
+    if s.err is .Some(e) {
+        return SqlFragment.error(e)
+    }
+    if s.projections.is_empty() {
+        return SqlFragment.error(sql.Error.Usage)
+    }
+    let f = SqlFragment.empty()
+
+    // WITH CTEs
+    if !s.ctes.is_empty() {
+        f.push_lit("WITH ")
+        for i in 0..s.ctes.len() {
+            if i > 0 { f.push_lit(", ") }
+            f.push_ident(s.ctes[i].name)
+            f.push_lit(" AS (")
+            f.push_fragment(s.ctes[i].body)
+            f.push_lit(")")
+        }
+        f.push_lit(" ")
+    }
+
+    // SELECT [DISTINCT [ON (...)]]
+    f.push_lit("SELECT ")
+    if !s.distinct_on.is_empty() {
+        f.push_lit("DISTINCT ON (")
+        for i in 0..s.distinct_on.len() {
+            if i > 0 { f.push_lit(", ") }
+            s.distinct_on[i].write_to(mut f)
+        }
+        f.push_lit(") ")
+    } else if s.distinct {
+        f.push_lit("DISTINCT ")
+    }
+
+    // Projections
+    for i in 0..s.projections.len() {
+        if i > 0 { f.push_lit(", ") }
+        s.projections[i].write_to(mut f)
+    }
+
+    // FROM
+    f.push_lit(" FROM ")
+    s.from.write_to(mut f)
+
+    // JOINs
+    for i in 0..s.joins.len() {
+        let j = s.joins[i]
+        f.push_lit(join_kind_sql(j.kind))
+        j.table.write_to(mut f)
+        if j.on is .Some(on_frag) {
+            f.push_lit(" ON ")
+            f.push_fragment(on_frag)
+        }
+    }
+
+    // WHERE
+    if !s.wheres.is_empty() {
+        f.push_lit(" WHERE ")
+        for i in 0..s.wheres.len() {
+            if i > 0 { f.push_lit(" AND ") }
+            if s.wheres.len() > 1 {
+                f.push_lit("(")
+                f.push_fragment(s.wheres[i])
+                f.push_lit(")")
+            } else {
+                f.push_fragment(s.wheres[i])
+            }
+        }
+    }
+
+    // GROUP BY
+    if !s.group_bys.is_empty() {
+        f.push_lit(" GROUP BY ")
+        for i in 0..s.group_bys.len() {
+            if i > 0 { f.push_lit(", ") }
+            s.group_bys[i].write_to(mut f)
+        }
+    }
+
+    // HAVING
+    if !s.havings.is_empty() {
+        f.push_lit(" HAVING ")
+        for i in 0..s.havings.len() {
+            if i > 0 { f.push_lit(" AND ") }
+            if s.havings.len() > 1 {
+                f.push_lit("(")
+                f.push_fragment(s.havings[i])
+                f.push_lit(")")
+            } else {
+                f.push_fragment(s.havings[i])
+            }
+        }
+    }
+
+    // ORDER BY
+    if !s.order_bys.is_empty() {
+        f.push_lit(" ORDER BY ")
+        for i in 0..s.order_bys.len() {
+            if i > 0 { f.push_lit(", ") }
+            s.order_bys[i].write_to(mut f)
+        }
+    }
+
+    // LIMIT / OFFSET
+    if s.limit_val is .Some(lim) {
+        f.push_lit(" LIMIT ")
+        let lim_str = std.text.with_capacity(16)
+        std.text.push_u64(mut lim_str, lim)
+        f.push_lit(lim_str)
+    }
+    if s.offset_val is .Some(off) {
+        f.push_lit(" OFFSET ")
+        let off_str = std.text.with_capacity(16)
+        std.text.push_u64(mut off_str, off)
+        f.push_lit(off_str)
+    }
+
+    // Row locking
+    if !(s.lock is .None) {
+        f.push_lit(row_lock_sql(s.lock))
+    }
+
+    f
+}
+
+/// Render `s` to dialect-native SQL and bound parameters without consuming `s`.
+pub fn Select.to_sql<D: Dialect, T>(s: Select<D, T>) -> BuiltQuery from {} fails { sql.Error } {
+    let frag = s.to_fragment()
+    let w = SqlWriter.new()
+    w.fragment<D>(frag)?
+    w.finish()
+}
+
+/// Convert `s` into a Blood `sql.Query` for use with `sql.Batch`, `sql.Tx`, or `sql"..."`.
+pub fn Select.to_query<D, T>(s: Select<D, T>) -> sql.Query from {} {
+    s.to_fragment().to_query()
+}
+
+/// Execute `s` against the active `sql.Db` and decode all returned rows into `Vec<T>`.
+pub fn Select.all<D: Dialect, T: sql.Row>(s: Select<D, T>) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let built = s.to_sql()?
+    sql.query_as<T>(built.sql, built.params.view_of())?
+}
+
+/// Execute `s` against the active `sql.Db` and decode exactly one row into `T`.
+/// Fails with `sql.Error.NotFound` on 0 rows and `sql.Error.Decode` on >1 row.
+pub fn Select.one<D: Dialect, T: sql.Row>(s: Select<D, T>) -> T needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let built = s.to_sql()?
+    sql.query_one<T>(built.sql, built.params.view_of())?
+}
+
+/// Execute `s` against the active `sql.Db` and decode at most one row into `Option<T>`.
+pub fn Select.opt<D: Dialect, T: sql.Row>(s: Select<D, T>) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let built = s.to_sql()?
+    sql.query_opt<T>(built.sql, built.params.view_of())?
+}
+
+/// Execute a single-column scalar `Select<D, T>` and decode the single cell via `sql.FromVal`.
+pub fn Select.scalar<D: Dialect, T: sql.FromVal>(s: Select<D, T>) -> T needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let built = s.to_sql()?
+    sql.scalar<T>(built.sql, built.params.view_of())?
+}
+
+/// Execute a single-column scalar `Select<D, T>`, returning `.None` on 0 rows or `NULL`.
+pub fn Select.scalar_opt<D: Dialect, T: sql.FromVal>(s: Select<D, T>) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let built = s.to_sql()?
+    sql.scalar_opt<T>(built.sql, built.params.view_of())?
+}

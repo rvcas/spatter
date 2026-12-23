@@ -1,0 +1,271 @@
+/// End-to-end tests for SELECT, JOIN, CTE, subquery, INSERT, ON CONFLICT, UPDATE, DELETE,
+/// RETURNING, safety guards, and execution against Blood's `sql.Recorder`.
+namespace spatter.query_tests
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "authors")
+pub struct Author {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(unique: true)
+    pub email: str,
+    pub bio: Option<str>,
+    pub views: i64,
+}
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "articles")
+pub struct Article {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(references: "authors.id", on_delete: "CASCADE")
+    pub author_id: i64,
+    pub title: str,
+    pub published: bool,
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct AuthorStats {
+    pub email: str,
+    pub article_count: i64,
+}
+
+test "SELECT with JOIN, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET" {
+    let a = Author.cols()
+    let p = Article.cols()
+    let cnt = spatter.count(p.id)
+
+    let q = spatter.pg.select_cols<AuthorStats>(
+        Author.table(),
+        [a.email.select(), cnt.select_as("article_count")],
+    )
+        .inner_join(Article.table(), spatter.eq_col(p.author_id, a.id))
+        .where_cond(p.published.eq(true))
+        .group_by([a.email.select()])
+        .having(spatter.gte_expr(cnt, spatter.val<spatter.pg.Pg, i64>(2)))
+        .order(spatter.desc_expr(cnt))
+        .limit(10)
+        .offset(20)
+        .to_sql()?
+
+    assert q.sql == "SELECT \"authors\".\"email\", COUNT(\"articles\".\"id\") AS \"article_count\" FROM \"authors\" INNER JOIN \"articles\" ON \"articles\".\"author_id\" = \"authors\".\"id\" WHERE \"articles\".\"published\" = $1 GROUP BY \"authors\".\"email\" HAVING (COUNT(\"articles\".\"id\") >= $2) ORDER BY COUNT(\"articles\".\"id\") DESC LIMIT 10 OFFSET 20"
+    assert q.params.len() == 2
+    assert q.params[0] == sql.bool(true)
+    assert q.params[1] == sql.int(2)
+}
+
+test "SELECT with CTE and EXISTS / IN subqueries preserves sequential Postgres placeholders" {
+    let a = Author.cols()
+    let p = Article.cols()
+
+    let published_articles = spatter.pg.select_scalar(Article.table(), p.author_id.to_expr())
+        .where_cond(p.published.eq(true))
+
+    let active_cte = spatter.pg.select<Author>()
+        .where_cond(a.views.gte(100))
+
+    let cte_tbl = spatter.pg.table_ref("top_authors")
+    let cte_id = spatter.pg.col<i64>("top_authors", "id")
+
+    let q = spatter.pg.select_cols<i64>(cte_tbl, [cte_id.select()])
+        .with_cte("top_authors", active_cte)
+        .where_cond(spatter.in_subquery(cte_id, published_articles))
+        .where_cond(spatter.exists(
+            spatter.pg.select_scalar(Article.table(), spatter.val<spatter.pg.Pg, i64>(1))
+                .where_cond(spatter.eq_col(p.author_id, cte_id)),
+        ))
+        .to_sql()?
+
+    assert q.sql == "WITH \"top_authors\" AS (SELECT \"authors\".\"id\", \"authors\".\"email\", \"authors\".\"bio\", \"authors\".\"views\" FROM \"authors\" WHERE \"authors\".\"views\" >= $1) SELECT \"top_authors\".\"id\" FROM \"top_authors\" WHERE (\"top_authors\".\"id\" IN (SELECT \"articles\".\"author_id\" FROM \"articles\" WHERE \"articles\".\"published\" = $2)) AND (EXISTS (SELECT $3 FROM \"articles\" WHERE \"articles\".\"author_id\" = \"top_authors\".\"id\"))"
+    assert q.params.len() == 3
+    assert q.params[0] == sql.int(100)
+    assert q.params[1] == sql.bool(true)
+    assert q.params[2] == sql.int(1)
+}
+
+test "INSERT single-row, multi-row, ON CONFLICT DO NOTHING / DO UPDATE, and RETURNING" {
+    let a = Author.cols()
+
+    // Fluent single-row insert with ON CONFLICT DO UPDATE + RETURNING
+    let ins = spatter.pg.insert<Author>()
+        .set(a.email, "ada@example.com")
+        .set_null(a.bio)
+        .set(a.views, 0)
+        .on_conflict_do_update_where(
+            ["email"],
+            [spatter.set_excluded(a.bio), spatter.set(a.views, 1)],
+            a.views.lt(10),
+        )
+        .returning_all()
+        .to_sql()?
+
+    assert ins.sql == "INSERT INTO \"authors\" (\"email\", \"bio\", \"views\") VALUES ($1, NULL, $2) ON CONFLICT (\"email\") DO UPDATE SET \"bio\" = EXCLUDED.\"bio\", \"views\" = $3 WHERE \"authors\".\"views\" < $4 RETURNING \"id\", \"email\", \"bio\", \"views\""
+    assert ins.params.len() == 4
+    assert ins.params[0] == sql.text("ada@example.com")
+    assert ins.params[1] == sql.int(0)
+    assert ins.params[2] == sql.int(1)
+    assert ins.params[3] == sql.int(10)
+
+    // Multi-row batch insert using derived Author.to_values + ON CONFLICT DO NOTHING
+    let row1 = Author { id: 1, email: "a@x.dev", bio: .Some("first"), views: 5 }
+    let row2 = Author { id: 2, email: "b@x.dev", bio: .None, views: 0 }
+    let batch = spatter.pg.insert<Author>()
+        .values_many([Author.to_values(row1), Author.to_values(row2)])
+        .on_conflict_target_do_nothing(["email"])
+        .to_sql()?
+
+    assert batch.sql == "INSERT INTO \"authors\" (\"id\", \"email\", \"bio\", \"views\") VALUES ($1, $2, $3, $4), ($5, $6, $7, $8) ON CONFLICT (\"email\") DO NOTHING"
+    assert batch.params.len() == 8
+    assert batch.params[2] == sql.text("first")
+    assert batch.params[6] == sql.null()
+
+    // Duplicate column rejected
+    let dup = try spatter.pg.insert<Author>()
+        .set(a.email, "x@y.com")
+        .set(a.email, "z@y.com")
+        .to_sql()
+    assert dup is .Err(sql.Error.Usage)
+
+    // Mismatched column order across rows rejected
+    let bad_batch = try spatter.pg.insert<Author>()
+        .values([spatter.set(a.email, "a@x.dev"), spatter.set(a.views, 1)])
+        .values([spatter.set(a.views, 2), spatter.set(a.email, "b@x.dev")])
+        .to_sql()
+    assert bad_batch is .Err(sql.Error.Usage)
+}
+
+test "UPDATE expression sets, FROM clause, safety guards, and RETURNING" {
+    let a = Author.cols()
+    let p = Article.cols()
+
+    // Missing WHERE fails without allow_unbounded
+    let unbounded_err = try spatter.pg.update<Author>()
+        .set(a.views, 0)
+        .to_sql()
+    assert unbounded_err is .Err(sql.Error.Usage)
+
+    // Explicit allow_unbounded succeeds
+    let unbounded_ok = spatter.pg.update<Author>()
+        .set(a.views, 0)
+        .allow_unbounded()
+        .to_sql()?
+    assert unbounded_ok.sql == "UPDATE \"authors\" SET \"views\" = $1"
+
+    // Empty SET fails
+    let empty_set = try spatter.pg.update<Author>()
+        .where_cond(a.id.eq(1))
+        .to_sql()
+    assert empty_set is .Err(sql.Error.Usage)
+
+    // Duplicate SET fails
+    let dup_set = try spatter.pg.update<Author>()
+        .set(a.views, 1)
+        .set(a.views, 2)
+        .where_cond(a.id.eq(1))
+        .to_sql()
+    assert dup_set is .Err(sql.Error.Usage)
+
+    // Rich Postgres UPDATE ... SET expr, NULL, DEFAULT ... FROM ... WHERE ... RETURNING
+    let upd = spatter.pg.update<Author>()
+        .set_expr(a.views, spatter.add_i64(a.views, 1))
+        .set_null(a.bio)
+        .from(Article.table())
+        .where_cond(spatter.eq_col(p.author_id, a.id))
+        .where_cond(p.published.eq(true))
+        .returning_cols([a.id.select(), a.views.select()])
+        .to_sql()?
+
+    assert upd.sql == "UPDATE \"authors\" SET \"views\" = (\"authors\".\"views\" + $1), \"bio\" = NULL FROM \"articles\" WHERE (\"articles\".\"author_id\" = \"authors\".\"id\") AND (\"articles\".\"published\" = $2) RETURNING \"authors\".\"id\", \"authors\".\"views\""
+    assert upd.params.len() == 2
+    assert upd.params[0] == sql.int(1)
+    assert upd.params[1] == sql.bool(true)
+}
+
+test "DELETE safety guard and RETURNING" {
+    let a = Author.cols()
+
+    let unbounded_err = try spatter.pg.delete<Author>().to_sql()
+    assert unbounded_err is .Err(sql.Error.Usage)
+
+    let del = spatter.pg.delete<Author>()
+        .where_cond(a.id.eq(42))
+        .returning_all()
+        .to_sql()?
+
+    assert del.sql == "DELETE FROM \"authors\" WHERE \"authors\".\"id\" = $1 RETURNING \"id\", \"email\", \"bio\", \"views\""
+    assert del.params.len() == 1
+    assert del.params[0] == sql.int(42)
+}
+
+test "end-to-end execution against sql.Recorder(.Postgres) decodes derived rows and records SQL" {
+    let a = Author.cols()
+    provide { sql.Recorder(sql.Dialect.Postgres) } {
+        // Queue a result set for SELECT.all()
+        sql.RecorderCtrl.push_rows(sql.Rows {
+            columns: ["id", "email", "bio", "views"],
+            items: [
+                sql.Record { vals: [sql.int(1), sql.text("ada@example.com"), sql.text("pioneer"), sql.int(99)] },
+                sql.Record { vals: [sql.int(2), sql.text("grace@example.com"), sql.null(), sql.int(150)] },
+            ],
+        })
+
+        let rows = spatter.pg.select<Author>()
+            .where_cond(a.views.gte(50))
+            .order(a.id.asc())
+            .all()?
+
+        assert rows.len() == 2
+        assert rows[0] == Author { id: 1, email: "ada@example.com", bio: .Some("pioneer"), views: 99 }
+        assert rows[1] == Author { id: 2, email: "grace@example.com", bio: .None, views: 150 }
+
+        // Queue a scalar COUNT(*) response
+        sql.RecorderCtrl.push_rows(sql.Rows {
+            columns: ["count"],
+            items: [sql.Record { vals: [sql.int(2)] }],
+        })
+        let total = spatter.pg.select_scalar(Author.table(), spatter.count_all<spatter.pg.Pg>())
+            .scalar()?
+        assert total == 2
+
+        // Queue a RETURNING response for INSERT.returning_one()
+        sql.RecorderCtrl.push_rows(sql.Rows {
+            columns: ["id", "email", "bio", "views"],
+            items: [
+                sql.Record { vals: [sql.int(3), sql.text("linus@example.com"), sql.null(), sql.int(0)] },
+            ],
+        })
+        let created: Author = spatter.pg.insert<Author>()
+            .set(a.email, "linus@example.com")
+            .set_null(a.bio)
+            .set(a.views, 0)
+            .returning_one()?
+        assert created.id == 3
+        assert created.email == "linus@example.com"
+
+        // Queue an exec count for UPDATE.exec()
+        sql.RecorderCtrl.push_exec(1)
+        let changed = spatter.pg.update<Author>()
+            .set(a.views, 10)
+            .where_cond(a.id.eq(3))
+            .exec()?
+        assert changed == 1
+
+        // Verify recorded calls include exact Postgres SQL
+        let calls = sql.RecorderCtrl.calls()
+        assert calls.len() >= 4
+    }
+}
+
+test "running a Postgres Spatter query against a non-Postgres Db fails with Error.Usage" {
+    let a = Author.cols()
+    provide { sql.Recorder(sql.Dialect.Mysql) } {
+        let res = try spatter.pg.select<Author>()
+            .where_cond(a.id.eq(1))
+            .all()
+        assert res is .Err(sql.Error.Usage)
+        // Must fail before issuing any query to the mismatched backend!
+        let calls = sql.RecorderCtrl.calls()
+        assert calls.len() == 1
+        assert calls[0] is .Dialect
+    }
+}

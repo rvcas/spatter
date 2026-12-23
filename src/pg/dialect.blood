@@ -1,0 +1,176 @@
+/// PostgreSQL dialect marker, capability trait implementations, Postgres-specific operators,
+/// and ergonomic `spatter.pg.*` query entrypoints.
+namespace spatter.pg
+
+/// Zero-sized PostgreSQL dialect marker type.
+///
+/// Parameterizes `spatter.Column<Pg, T>`, `spatter.Expr<Pg, T>`, `spatter.Select<Pg, T>`,
+/// `spatter.Insert<Pg, T>`, `spatter.Update<Pg, T>`, and `spatter.Delete<Pg, T>`.
+@derive(Copy, Eq, Show)
+pub struct Pg {}
+
+impl spatter.Dialect for Pg {
+    fn sql_dialect() -> sql.Dialect { sql.Dialect.Postgres }
+    fn dialect_name() -> str { "postgres" }
+    fn quote_ident(name: str) -> str { spatter.quote_double(name) }
+    fn placeholder(index: u64) -> str { spatter.placeholder_dollar(index) }
+    fn supports_set_default() -> bool { true }
+    fn supports_default_values() -> bool { true }
+    fn max_bind_params() -> u64 { 32_767 }
+}
+
+impl spatter.SupportsReturning for Pg {
+    fn returning_supported() -> bool { true }
+}
+
+impl spatter.SupportsOnConflict for Pg {
+    fn on_conflict_supported() -> bool { true }
+}
+
+impl spatter.SupportsIlike for Pg {
+    fn ilike_supported() -> bool { true }
+}
+
+impl spatter.SupportsNullsOrder for Pg {
+    fn nulls_order_supported() -> bool { true }
+}
+
+impl spatter.SupportsDistinctOn for Pg {
+    fn distinct_on_supported() -> bool { true }
+}
+
+impl spatter.SupportsRowLock for Pg {
+    fn row_lock_supported() -> bool { true }
+}
+
+impl spatter.SupportsUpdateFrom for Pg {
+    fn update_from_supported() -> bool { true }
+}
+
+impl spatter.SupportsSchemaQualifier for Pg {
+    fn schema_qualifier_supported() -> bool { true }
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic PostgreSQL query entrypoints
+// ---------------------------------------------------------------------------
+
+/// Start a PostgreSQL `SELECT` projecting all columns of `T`.
+pub fn select<T: spatter.TableMeta>() -> spatter.Select<Pg, T> from {} {
+    spatter.select_from<Pg, T>()
+}
+
+/// Start a PostgreSQL `SELECT` projecting all columns of `T` under table alias `alias`.
+pub fn select_alias<T: spatter.TableMeta>(alias: str) -> spatter.Select<Pg, T> from {} {
+    spatter.select_from_alias<Pg, T>(alias)
+}
+
+/// Start a PostgreSQL `SELECT` with explicit projection items decoding into `T`.
+pub fn select_cols<T>(from: spatter.TableRef<Pg>, cols: [spatter.SelectItem<Pg>]) -> spatter.Select<Pg, T> from {} {
+    spatter.select_cols<Pg, T>(from, cols)
+}
+
+/// Start a PostgreSQL scalar `SELECT` returning a single expression of type `T`.
+pub fn select_scalar<T>(from: spatter.TableRef<Pg>, expr: spatter.Expr<Pg, T>) -> spatter.Select<Pg, T> from {} {
+    spatter.select_scalar<Pg, T>(from, expr)
+}
+
+/// Start a PostgreSQL `INSERT INTO` targeting `T`.
+pub fn insert<T: spatter.TableMeta>() -> spatter.Insert<Pg, T> from {} {
+    spatter.insert_into<Pg, T>()
+}
+
+/// Start a PostgreSQL `INSERT INTO` targeting an explicit `TableRef<Pg>`.
+pub fn insert_ref<T>(table: spatter.TableRef<Pg>) -> spatter.Insert<Pg, T> from {} {
+    spatter.insert_table<Pg, T>(table)
+}
+
+/// Start a PostgreSQL `UPDATE` targeting `T`.
+pub fn update<T: spatter.TableMeta>() -> spatter.Update<Pg, T> from {} {
+    spatter.update_table<Pg, T>()
+}
+
+/// Start a PostgreSQL `UPDATE` targeting an explicit `TableRef<Pg>`.
+pub fn update_ref<T>(table: spatter.TableRef<Pg>) -> spatter.Update<Pg, T> from {} {
+    spatter.update_ref<Pg, T>(table)
+}
+
+/// Start a PostgreSQL `DELETE FROM` targeting `T`.
+pub fn delete<T: spatter.TableMeta>() -> spatter.Delete<Pg, T> from {} {
+    spatter.delete_from<Pg, T>()
+}
+
+/// Start a PostgreSQL `DELETE FROM` targeting an explicit `TableRef<Pg>`.
+pub fn delete_ref<T>(table: spatter.TableRef<Pg>) -> spatter.Delete<Pg, T> from {} {
+    spatter.delete_ref<Pg, T>(table)
+}
+
+/// Construct a PostgreSQL `TableRef<Pg>` for `name`.
+pub fn table_ref(name: str) -> spatter.TableRef<Pg> from {} {
+    spatter.TableRef.new<Pg>(name)
+}
+
+/// Construct a schema-qualified PostgreSQL `TableRef<Pg>` (`"schema"."name"`).
+pub fn schema_table_ref(schema: str, name: str) -> spatter.TableRef<Pg> from {} {
+    spatter.TableRef.with_schema<Pg>(schema, name)
+}
+
+/// Construct a typed PostgreSQL `Column<Pg, T>` for programmatic schemas.
+pub fn col<T>(table: str, name: str) -> spatter.Column<Pg, T> from {} {
+    spatter.Column.new<Pg, T>(table, name)
+}
+
+// ---------------------------------------------------------------------------
+// PostgreSQL-specific expression helpers (JSONB, regex, casting)
+// ---------------------------------------------------------------------------
+
+/// PostgreSQL JSONB containment operator: `"t"."col" @> $json::jsonb`.
+pub fn jsonb_contains(col: spatter.Column<Pg, str>, json_str: str) -> spatter.Expr<Pg, bool> from {} {
+    let q = sql.begin(2, 16)
+    let f = spatter.SqlFragment.empty()
+    col.write_qualified(mut f)
+    f.push_lit(" @> ")
+    f.push_to_val(json_str)
+    f.push_lit("::jsonb")
+    let _ = q
+    spatter.raw<Pg, bool>(f.to_query())
+}
+
+/// PostgreSQL JSONB key existence operator: `jsonb_exists("t"."col", $key)`.
+/// Uses the function form so `?` never collides with placeholder scanners.
+pub fn jsonb_has_key(col: spatter.Column<Pg, str>, key: str) -> spatter.Expr<Pg, bool> from {} {
+    let f = spatter.SqlFragment.lit("jsonb_exists(")
+    col.write_qualified(mut f)
+    f.push_lit(", ")
+    f.push_to_val(key)
+    f.push_lit(")")
+    spatter.raw<Pg, bool>(f.to_query())
+}
+
+/// PostgreSQL JSONB field text extraction: `("t"."col" ->> $key)`.
+pub fn jsonb_field_text(col: spatter.Column<Pg, str>, key: str) -> spatter.Expr<Pg, str> from {} {
+    let f = spatter.SqlFragment.lit("(")
+    col.write_qualified(mut f)
+    f.push_lit(" ->> ")
+    f.push_to_val(key)
+    f.push_lit(")")
+    spatter.raw<Pg, str>(f.to_query())
+}
+
+/// PostgreSQL POSIX regex match: `"t"."col" ~ $pattern`.
+pub fn regex_match(col: spatter.Column<Pg, str>, pattern: str) -> spatter.Expr<Pg, bool> from {} {
+    let f = spatter.SqlFragment.empty()
+    col.write_qualified(mut f)
+    f.push_lit(" ~ ")
+    f.push_to_val(pattern)
+    spatter.raw<Pg, bool>(f.to_query())
+}
+
+/// PostgreSQL case-insensitive POSIX regex match: `"t"."col" ~* $pattern`.
+pub fn regex_imatch(col: spatter.Column<Pg, str>, pattern: str) -> spatter.Expr<Pg, bool> from {} {
+    let f = spatter.SqlFragment.empty()
+    col.write_qualified(mut f)
+    f.push_lit(" ~* ")
+    f.push_to_val(pattern)
+    spatter.raw<Pg, bool>(f.to_query())
+}
