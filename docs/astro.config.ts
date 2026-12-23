@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import cloudflare from "@astrojs/cloudflare";
 import { defineConfig } from "astro/config";
 import tailwindcss from "@tailwindcss/vite";
 import nimbus, {
@@ -24,6 +25,12 @@ const nimbusConfig = defineNimbusConfig({
   github: "https://github.com/rvcas/spatter",
   editPattern: "https://github.com/rvcas/spatter/edit/main/docs/{path}",
   socialImageAlt: "Spatter — typed SQL query builder for Blood",
+  rendering: {
+    default: "request",
+  },
+  agents: {
+    mcp: true,
+  },
   head: [
     { tag: "meta", attrs: { name: "theme-color", content: "#090909" } },
   ],
@@ -70,8 +77,12 @@ const nimbusConfig = defineNimbusConfig({
 });
 
 export default defineConfig({
-  // nimbus:adapter
-  output: "static",
+  output: "server",
+  adapter: cloudflare({
+    prerenderEnvironment: "node",
+    imageService: "compile",
+  }),
+  session: false,
   markdown: {
     shikiConfig: {
       langs: [bloodLanguage],
