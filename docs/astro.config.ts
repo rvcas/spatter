@@ -36,7 +36,6 @@ const nimbusConfig = defineNimbusConfig({
   ],
   sidebar: {
     items: [
-      "index",
       {
         label: "Get Started",
         items: [

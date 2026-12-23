@@ -1,12 +1,15 @@
 ---
 title: Spatter
 description: Typed SQL query builder and schema toolkit for Blood.
+mode: custom
+sidebar: false
+tableOfContents: false
 ---
 
-Spatter is a Drizzle-like SQL query builder for [Blood](https://blood-lang.org), built on top of Blood's `sql` service interface.
+import Landing from "@/components/Landing.astro";
 
-Define your schema once with a dialect derive (`spatter.pg.Table`, `spatter.mysql.Table`, or `spatter.sqlite.Table`). From there, every query is written in one dialect-generic API — with compile-time column types, `.{ ... }` inserts and patches, typed custom projections, and capability-gated SQL clauses.
-
+<Landing>
+  <div slot="pg-blood">
 ```blood
 @derive(spatter.pg.Table, Eq, Show)
 @spatter.pg.Table(name: "users", schema: "app")
@@ -31,39 +34,126 @@ let active = User.select()
     .order(u.views.desc_nulls_last())
     .first()?
 ```
+  </div>
 
-## Supported databases
+  <div slot="pg-sql">
+```sql
+-- User.insert().values(...).returning_one()
+INSERT INTO "app"."users" ("email")
+VALUES ($1)
+RETURNING "id", "email", "bio", "views"
+-- params: ["ada@acme.com"]
 
-Spatter ships with three first-class dialects sharing the same query core:
+-- User.select().filter(...).order(...).first()
+SELECT "app"."users"."id",
+       "app"."users"."email",
+       "app"."users"."bio",
+       "app"."users"."views"
+FROM "app"."users"
+WHERE ("app"."users"."views" >= $1
+   AND "app"."users"."email" ILIKE $2)
+ORDER BY "app"."users"."views" DESC NULLS LAST
+LIMIT 1
+-- params: [10, "%@acme.com"]
+```
+  </div>
 
-<CardGrid>
-  <Card title="PostgreSQL" icon="ph:database" href="/databases/postgresql/">
-    <code>$1, $2</code> placeholders, schemas, <code>RETURNING</code>, <code>ON CONFLICT</code>, <code>DISTINCT ON</code>, <code>ILIKE</code>, <code>JSONB</code>, regex, and row locking.
-  </Card>
-  <Card title="MySQL" icon="ph:database" href="/databases/mysql/">
-    Backtick quoting, <code>?</code> placeholders, <code>INSERT IGNORE</code>, <code>ON DUPLICATE KEY UPDATE</code>, InnoDB foreign keys, and <code>FOR UPDATE</code>.
-  </Card>
-  <Card title="SQLite" icon="ph:database" href="/databases/sqlite/">
-    SQLite 3.35+ <code>STRICT</code>, <code>WITHOUT ROWID</code>, <code>AUTOINCREMENT</code>, <code>RETURNING</code>, <code>ON CONFLICT</code>, and <code>INSERT OR IGNORE/REPLACE</code>.
-  </Card>
-  <Card title="Capability Matrix" icon="ph:table" href="/databases/capabilities/">
-    Full compile-time feature comparison across PostgreSQL, MySQL, and SQLite.
-  </Card>
-</CardGrid>
+  <div slot="mysql-blood">
+```blood
+@derive(spatter.mysql.Table, Eq, Show)
+@spatter.mysql.Table(name: "customers", engine: "InnoDB")
+pub struct Customer {
+    @spatter.mysql.Table(pk: true, auto_increment: true)
+    pub id: i64,
+    @spatter.mysql.Table(unique: true)
+    pub email: str,
+    pub note: Option<str>,
+    @spatter.mysql.Table(default_sql: "0")
+    pub credits: i64,
+}
 
-## Start here
+let c = Customer.cols()
 
-<CardGrid>
-  <Card title="Installation" icon="ph:download-simple" href="/getting-started/installation/">
-    Add Spatter and a Blood SQL driver to your project.
-  </Card>
-  <Card title="Quickstart" icon="ph:rocket-launch" href="/getting-started/quickstart/">
-    Define a table, run CRUD queries, and test against in-memory SQLite.
-  </Card>
-  <Card title="Typed Projections" icon="ph:columns" href="/queries/projections/">
-    Shape custom query results with <code>@derive(spatter.Projection)</code> and <code>.{"{ ... }"}</code>.
-  </Card>
-  <Card title="Fluent Operators" icon="ph:funnel" href="/queries/operators/">
-    Compose predicates, aggregates, ordering, and subqueries on typed columns.
-  </Card>
-</CardGrid>
+let affected = Customer.insert()
+    .values(.{ email: "ada@shop.dev", credits: .Some(50) })
+    .on_duplicate_key_update([spatter.set(c.credits, 100)])
+    .exec()?
+
+let vip = Customer.select()
+    .filter(c.credits.gte(50))
+    .order(c.credits.desc())
+    .first()?
+```
+  </div>
+
+  <div slot="mysql-sql">
+```sql
+-- Customer.insert().values(...).on_duplicate_key_update(...)
+INSERT INTO `customers` (`email`, `credits`)
+VALUES (?, ?)
+ON DUPLICATE KEY UPDATE `credits` = ?
+-- params: ["ada@shop.dev", 50, 100]
+
+-- Customer.select().filter(...).order(...).first()
+SELECT `customers`.`id`,
+       `customers`.`email`,
+       `customers`.`note`,
+       `customers`.`credits`
+FROM `customers`
+WHERE `customers`.`credits` >= ?
+ORDER BY `customers`.`credits` DESC
+LIMIT 1
+-- params: [50]
+```
+  </div>
+
+  <div slot="sqlite-blood">
+```blood
+@derive(spatter.sqlite.Table, Eq, Show)
+@spatter.sqlite.Table(name: "notes", strict: true)
+pub struct Note {
+    @spatter.sqlite.Table(pk: true, auto_increment: true)
+    pub id: i64,
+    @spatter.sqlite.Table(unique: true)
+    pub slug: str,
+    pub body: Option<str>,
+    @spatter.sqlite.Table(default_sql: "0")
+    pub pinned: bool,
+}
+
+let n = Note.cols()
+
+let saved = Note.insert()
+    .values(.{ slug: "hello-sqlite", body: .Some("fast") })
+    .on_conflict_do_update(["slug"], [spatter.set_excluded(n.body)])
+    .returning_one()?
+
+let latest = Note.select()
+    .filter(n.pinned.eq(true))
+    .order(n.id.desc())
+    .first()?
+```
+  </div>
+
+  <div slot="sqlite-sql">
+```sql
+-- Note.insert().values(...).on_conflict_do_update(...).returning_one()
+INSERT INTO "notes" ("slug", "body")
+VALUES (?, ?)
+ON CONFLICT ("slug") DO UPDATE SET "body" = EXCLUDED."body"
+RETURNING "id", "slug", "body", "pinned"
+-- params: ["hello-sqlite", "fast"]
+
+-- Note.select().filter(...).order(...).first()
+SELECT "notes"."id",
+       "notes"."slug",
+       "notes"."body",
+       "notes"."pinned"
+FROM "notes"
+WHERE "notes"."pinned" = ?
+ORDER BY "notes"."id" DESC
+LIMIT 1
+-- params: [true]
+```
+  </div>
+</Landing>

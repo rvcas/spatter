@@ -71,7 +71,7 @@ const resolveSectionHref = (href: string): string =>
         </a>
       </slot>
 
-      {showSections && (
+      {showSections ? (
         <nav aria-label="Sections" class="hidden md:flex items-center gap-1 ms-4 ps-4 border-s border-border h-6 min-w-0 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {sections.map((section) => (
             <a
@@ -87,6 +87,33 @@ const resolveSectionHref = (href: string): string =>
               {section.label}
             </a>
           ))}
+        </nav>
+      ) : (
+        <nav aria-label="Primary" class="hidden sm:flex items-center gap-1 ms-3 ps-3 border-s border-border h-6">
+          <a
+            href={resolveSectionHref("/getting-started/installation/")}
+            aria-current={currentSlug !== "/" && !currentSlug.startsWith("/databases") ? "page" : undefined}
+            class:list={[
+              "px-2.5 py-1 rounded-md text-[0.8125rem] leading-4 font-medium no-underline transition-colors whitespace-nowrap",
+              currentSlug !== "/" && !currentSlug.startsWith("/databases")
+                ? "text-foreground bg-accent"
+                : "text-muted-foreground hover:text-foreground hover:bg-accent/60",
+            ]}
+          >
+            Docs
+          </a>
+          <a
+            href={resolveSectionHref("/databases/capabilities/")}
+            aria-current={currentSlug.startsWith("/databases") ? "page" : undefined}
+            class:list={[
+              "px-2.5 py-1 rounded-md text-[0.8125rem] leading-4 font-medium no-underline transition-colors whitespace-nowrap",
+              currentSlug.startsWith("/databases")
+                ? "text-foreground bg-accent"
+                : "text-muted-foreground hover:text-foreground hover:bg-accent/60",
+            ]}
+          >
+            Databases
+          </a>
         </nav>
       )}
     </div>
