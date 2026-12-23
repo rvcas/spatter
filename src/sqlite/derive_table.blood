@@ -1,105 +1,11 @@
 /// Compile-time `@derive(spatter.sqlite.Table)` implementation using `std.meta`.
 ///
-/// Emits `{T}.Cols`, `{T}.New` (`impl spatter.InsertRow`), `{T}.Patch` (`impl spatter.PatchRow`),
-/// typed `{T}.table()` / `{T}.table_as(alias)`, SQLite 3.35+ DDL helpers (supporting
-/// `INTEGER PRIMARY KEY AUTOINCREMENT`, `STRICT`, and `WITHOUT ROWID`),
-/// `impl spatter.TableMeta`, and `impl sql.Row`.
+/// Handles SQLite-specific header/field attributes (`strict`, `without_rowid`, `auto_increment`),
+/// SQLite storage affinity inference, rowid PK defaulting, and DDL rendering, delegating shared
+/// struct validation and AST emission to `src/derive_common.blood`.
 namespace spatter.sqlite
 
-priv const MAX_COL_TYPE_LEN: u64 = 128
-priv const MAX_DDL_EXPR_LEN: u64 = 256
-
-priv fn refuse(field: str, reason: str) -> std.meta.Refused {
-    std.meta.Refused { field: field.clone(), reason: reason.clone() }
-}
-
-priv fn def_canonical_path(s: std.meta.Schema, def: std.meta.Def) -> str {
-    let info = std.meta.def_info(s, def)
-    if info.generic_path != "" { info.generic_path.clone() } else { info.path.clone() }
-}
-
-priv fn single_type_arg(
-    s: std.meta.Schema,
-    def: std.meta.Def,
-    args: Vec<std.meta.Ty>,
-) -> Option<std.meta.Ty> {
-    if args.len() == 1 { return .Some(args[0]) }
-    let info = std.meta.def_info(s, def)
-    if args.len() == 0 && info.type_args.len() == 1 {
-        return .Some(info.type_args[0])
-    }
-    .None
-}
-
-priv fn option_inner_ty(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Ty> {
-    if ty.id >= s.types.len() { return .None }
-    match s.types[ty.id] {
-        .Named { def, args } => {
-            if def_canonical_path(s, def) == "std.Option" {
-                single_type_arg(s, def, args)
-            } else {
-                .None
-            }
-        },
-        _ => .None,
-    }
-}
-
-priv fn scalar_supported(k: std.meta.Scalar) -> bool {
-    match k {
-        .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .U64 | .F32 | .F64 => true,
-        _ => false,
-    }
-}
-
-priv fn check_field_ty(
-    s: std.meta.Schema,
-    field_name: str,
-    ty: std.meta.Ty,
-    in_option: bool,
-) fails { std.meta.Refused } {
-    if ty.id >= s.types.len() {
-        fail refuse(field_name, "unknown field type in spatter.sqlite.Table")
-    }
-    match s.types[ty.id] {
-        .Bool | .Str => {},
-        .Scalar { kind } => {
-            if !scalar_supported(kind) {
-                fail refuse(field_name, "unsupported scalar type for spatter.sqlite.Table")
-            }
-        },
-        .Named { def, args } => {
-            let path = def_canonical_path(s, def)
-            if path == "std.Vec" {
-                let .Some(elem) = single_type_arg(s, def, args) else {
-                    fail refuse(field_name, "only Vec<u8> is supported for spatter.sqlite.Table")
-                }
-                if elem.id >= s.types.len() {
-                    fail refuse(field_name, "only Vec<u8> is supported for spatter.sqlite.Table")
-                }
-                match s.types[elem.id] {
-                    .Scalar { kind: .U8 } => {},
-                    _ => fail refuse(field_name, "only Vec<u8> is supported for spatter.sqlite.Table"),
-                }
-            } else if path == "std.Option" {
-                if in_option {
-                    fail refuse(field_name, "nested Option<Option<T>> is not supported by spatter.sqlite.Table")
-                }
-                let .Some(inner) = single_type_arg(s, def, args) else {
-                    fail refuse(field_name, "unsupported Option field type for spatter.sqlite.Table")
-                }
-                check_field_ty(s, field_name, inner, true)?
-            } else {
-                let info = std.meta.def_info(s, def)
-                match info.shape {
-                    .Struct { linear: false, .. } | .Enum { linear: false, .. } => {},
-                    _ => fail refuse(field_name, "unsupported field type for spatter.sqlite.Table: ".concat(path)),
-                }
-            }
-        },
-        _ => fail refuse(field_name, "unsupported field type for spatter.sqlite.Table"),
-    }
-}
+priv const DIALECT_TRAIT: str = "spatter.sqlite.Table"
 
 /// Infer SQLite storage affinity (`INTEGER`, `REAL`, `TEXT`, `BLOB`) and nullability from a Blood type.
 priv fn infer_sqlite_type(s: std.meta.Schema, ty: std.meta.Ty) -> (str, bool) {
@@ -113,11 +19,11 @@ priv fn infer_sqlite_type(s: std.meta.Schema, ty: std.meta.Ty) -> (str, bool) {
             _ => ("TEXT", false),
         },
         .Named { def, args } => {
-            let path = def_canonical_path(s, def)
+            let path = spatter.internal.def_canonical_path(s, def)
             if path == "std.Vec" {
                 ("BLOB", false)
             } else if path == "std.Option" {
-                match single_type_arg(s, def, args) {
+                match spatter.internal.single_type_arg(s, def, args) {
                     .Some(inner) => {
                         let (inner_ty, _) = infer_sqlite_type(s, inner)
                         (inner_ty, true)
@@ -132,59 +38,10 @@ priv fn infer_sqlite_type(s: std.meta.Schema, ty: std.meta.Ty) -> (str, bool) {
     }
 }
 
-priv fn is_valid_sqlite_col_type(s: str) -> bool {
-    let bs: [u8] = s
-    let n = bs.len()
-    if n == 0 || n > MAX_COL_TYPE_LEN { return false }
-    let first = bs[0]
-    let alpha = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')
-    if !alpha || bs[n - 1] == ' ' { return false }
-    let depth: u64 = 0
-    for i in 0..n {
-        let b = bs[i]
-        let ok = (b >= 'A' && b <= 'Z')
-            || (b >= 'a' && b <= 'z')
-            || (b >= '0' && b <= '9')
-            || b == '_' || b == ' '
-        if ok {
-            continue
-        } else if b == '(' {
-            depth += 1
-        } else if b == ')' {
-            if depth == 0 { return false }
-            depth -= 1
-        } else if b == ',' {
-            if depth == 0 { return false }
-        } else {
-            return false
-        }
-    }
-    depth == 0
-}
-
-priv fn is_safe_ddl_expr(s: str) -> bool {
-    let bs: [u8] = s
-    let n = bs.len()
-    if n == 0 || n > MAX_DDL_EXPR_LEN { return false }
-    for i in 0..n {
-        let b = bs[i]
-        if b == ';' || b == 0 || b == '\n' || b == '\r' {
-            return false
-        }
-        if b == '-' && i + 1 < n && bs[i + 1] == '-' {
-            return false
-        }
-        if b == '/' && i + 1 < n && bs[i + 1] == '*' {
-            return false
-        }
-    }
-    true
-}
-
 priv fn check_header_attrs(attrs: Vec<std.meta.AttrArg>, target_name: str) fails { std.meta.Refused } {
     for k in ["pk", "column", "unique", "auto_increment", "col_type", "default_sql", "references", "on_delete", "on_update", "check"] {
         if std.meta.has_attr(attrs, k)? {
-            fail refuse(target_name, "attribute `".concat(k).concat("` is only valid on struct fields"))
+            fail spatter.internal.derive_refuse(target_name, "attribute `".concat(k).concat("` is only valid on struct fields"))
         }
     }
 }
@@ -192,42 +49,25 @@ priv fn check_header_attrs(attrs: Vec<std.meta.AttrArg>, target_name: str) fails
 priv fn check_field_attrs(attrs: Vec<std.meta.AttrArg>, field_name: str) fails { std.meta.Refused } {
     for k in ["name", "strict", "without_rowid"] {
         if std.meta.has_attr(attrs, k)? {
-            fail refuse(field_name, "attribute `".concat(k).concat("` is only valid on the struct header"))
+            fail spatter.internal.derive_refuse(field_name, "attribute `".concat(k).concat("` is only valid on the struct header"))
         }
     }
 }
 
-priv struct PlannedField {
-    priv field: std.meta.Field,
-    priv col_name: str,
-    priv schema_col: spatter.SchemaColumn,
-    priv explicit_pk: bool,
-    priv has_db_default: bool,
-    priv inner_opt_ty: Option<std.meta.Ty>,
-}
-
-priv fn plan_field(s: std.meta.Schema, f: std.meta.Field, without_rowid: bool) -> PlannedField fails { std.meta.Refused } {
+priv fn plan_field(
+    s: std.meta.Schema,
+    f: std.meta.Field,
+    without_rowid: bool,
+) -> spatter.internal.PlannedTableField fails { std.meta.Refused } {
     check_field_attrs(f.attrs, f.name)?
-    check_field_ty(s, f.name, f.ty, false)?
+    let common = spatter.internal.parse_common_field_attrs(s, f, DIALECT_TRAIT, false)?
 
-    let col_name = if std.meta.has_attr(f.attrs, "column")? {
-        std.meta.attr_str(f.attrs, "column", "")?
-    } else {
-        f.name.clone()
-    }
-    if !spatter.is_valid_ident(col_name) {
-        fail refuse(f.name, "invalid SQL column identifier `".concat(col_name).concat("`"))
-    }
-
-    let pk = std.meta.attr_bool(f.attrs, "pk")?
-    let unique = std.meta.attr_bool(f.attrs, "unique")?
     let auto_inc = std.meta.attr_bool(f.attrs, "auto_increment")?
-
     let (inferred_ty, nullable) = infer_sqlite_type(s, f.ty)
     let sql_type = if std.meta.has_attr(f.attrs, "col_type")? {
         let ct = std.meta.attr_str(f.attrs, "col_type", "")?
-        if !is_valid_sqlite_col_type(ct) {
-            fail refuse(f.name, "invalid SQLite col_type `".concat(ct).concat("`"))
+        if !spatter.internal.is_valid_col_type(ct, .Sqlite) {
+            fail spatter.internal.derive_refuse(f.name, "invalid SQLite col_type `".concat(ct).concat("`"))
         }
         ct
     } else {
@@ -236,529 +76,95 @@ priv fn plan_field(s: std.meta.Schema, f: std.meta.Field, without_rowid: bool) -
 
     if auto_inc {
         if without_rowid {
-            fail refuse(f.name, "SQLite forbids `auto_increment: true` on `WITHOUT ROWID` tables")
+            fail spatter.internal.derive_refuse(f.name, "SQLite forbids `auto_increment: true` on `WITHOUT ROWID` tables")
         }
         if !sql_type.eq_ignore_ascii_case("INTEGER") {
-            fail refuse(f.name, "SQLite `auto_increment: true` requires an `INTEGER` primary key column")
+            fail spatter.internal.derive_refuse(f.name, "SQLite `auto_increment: true` requires an `INTEGER` primary key column")
         }
     }
 
-    let default_sql: Option<str> = if std.meta.has_attr(f.attrs, "default_sql")? {
-        let d = std.meta.attr_str(f.attrs, "default_sql", "")?
-        if !is_safe_ddl_expr(d) {
-            fail refuse(f.name, "invalid default_sql expression")
-        }
-        .Some(d)
-    } else {
-        .None
-    }
+    let effective_pk = common.pk || auto_inc
+    let has_db_default = auto_inc || (common.default_sql is .Some(_))
 
-    let check_sql: Option<str> = if std.meta.has_attr(f.attrs, "check")? {
-        let ck = std.meta.attr_str(f.attrs, "check", "")?
-        if !is_safe_ddl_expr(ck) {
-            fail refuse(f.name, "invalid check expression")
-        }
-        .Some(ck)
-    } else {
-        .None
-    }
-
-    let on_delete: Option<spatter.ForeignKeyAction> = if std.meta.has_attr(f.attrs, "on_delete")? {
-        let raw = std.meta.attr_str(f.attrs, "on_delete", "")?
-        let act = try {
-            spatter.parse_fk_action(raw)?
-        } catch {
-            _ => fail refuse(f.name, "invalid on_delete action `".concat(raw).concat("`")),
-        }
-        .Some(act)
-    } else {
-        .None
-    }
-
-    let on_update: Option<spatter.ForeignKeyAction> = if std.meta.has_attr(f.attrs, "on_update")? {
-        let raw = std.meta.attr_str(f.attrs, "on_update", "")?
-        let act = try {
-            spatter.parse_fk_action(raw)?
-        } catch {
-            _ => fail refuse(f.name, "invalid on_update action `".concat(raw).concat("`")),
-        }
-        .Some(act)
-    } else {
-        .None
-    }
-
-    let references: Option<spatter.ForeignKey> = if std.meta.has_attr(f.attrs, "references")? {
-        let spec = std.meta.attr_str(f.attrs, "references", "")?
-        let fk = try {
-            spatter.parse_foreign_key_ref(spec, on_delete, on_update)?
-        } catch {
-            _ => fail refuse(f.name, "invalid references target `".concat(spec).concat("` (expected \"table.col\")")),
-        }
-        if fk.ref_schema is .Some(_) {
-            fail refuse(f.name, "SQLite foreign keys do not support schema-qualified references")
-        }
-        .Some(fk)
-    } else {
-        if on_delete is .Some(_) || on_update is .Some(_) {
-            fail refuse(f.name, "`on_delete` / `on_update` requires `references`")
-        }
-        .None
-    }
-
-    let effective_pk = pk || auto_inc
-    let has_db_default = auto_inc || (default_sql is .Some(_))
-    let inner_opt_ty = option_inner_ty(s, f.ty)
-
-    PlannedField {
+    spatter.internal.PlannedTableField {
         field: f.clone(),
-        col_name: col_name.clone(),
+        col_name: common.col_name.clone(),
         schema_col: spatter.SchemaColumn {
-            name: col_name,
+            name: common.col_name,
             sql_type,
             nullable,
             primary_key: effective_pk,
-            unique,
-            default_sql,
+            unique: common.unique,
+            default_sql: common.default_sql,
             generated_identity: false,
             auto_increment: auto_inc,
             unsigned: false,
             on_update_sql: .None,
-            references,
-            check_sql,
+            references: common.references,
+            check_sql: common.check_sql,
         },
         explicit_pk: effective_pk,
         has_db_default,
-        inner_opt_ty,
+        inner_opt_ty: common.inner_opt_ty,
     }
 }
 
-priv struct SqliteUses {
-    priv sqlite: std.meta.Def,
-    priv column: std.meta.Def,
-    priv table: std.meta.Def,
-    priv assignment: std.meta.Def,
-    priv drop_options: std.meta.Def,
-    priv spatter_table: std.meta.Def,
-    priv field_enum: std.meta.Def,
-    priv nullable_field_enum: std.meta.Def,
-    priv insert_row_trait: std.meta.Def,
-    priv patch_row_trait: std.meta.Def,
-    priv derive_col: std.meta.Def,
-    priv derive_col_alias: std.meta.Def,
-    priv derive_table: std.meta.Def,
-    priv derive_table_alias: std.meta.Def,
-    priv derive_drop_table_sql: std.meta.Def,
-    priv assign_val: std.meta.Def,
-    priv insert_req: std.meta.Def,
-    priv insert_opt: std.meta.Def,
-    priv patch_field: std.meta.Def,
-    priv patch_nullable: std.meta.Def,
-    priv collect_patch_cells: std.meta.Def,
-    priv sql_row: std.meta.Def,
-    priv decode_at: std.meta.Def,
-    priv option: std.meta.Def,
-    priv vec: std.meta.Def,
-}
-
-priv fn load_sqlite_uses(s: std.meta.Schema) -> SqliteUses fails { std.meta.Refused } {
-    SqliteUses {
-        sqlite: std.meta.declared_use(s, "spatter.sqlite.Sqlite")?,
-        column: std.meta.declared_use(s, "spatter.Column")?,
-        table: std.meta.declared_use(s, "spatter.Table")?,
-        assignment: std.meta.declared_use(s, "spatter.Assignment")?,
-        drop_options: std.meta.declared_use(s, "spatter.DropOptions")?,
-        spatter_table: std.meta.declared_use(s, "spatter.TableMeta")?,
-        field_enum: std.meta.declared_use(s, "spatter.Field")?,
-        nullable_field_enum: std.meta.declared_use(s, "spatter.NullableField")?,
-        insert_row_trait: std.meta.declared_use(s, "spatter.InsertRow")?,
-        patch_row_trait: std.meta.declared_use(s, "spatter.PatchRow")?,
-        derive_col: std.meta.declared_use(s, "spatter.sqlite.internal.derive_col")?,
-        derive_col_alias: std.meta.declared_use(s, "spatter.sqlite.internal.derive_col_alias")?,
-        derive_table: std.meta.declared_use(s, "spatter.sqlite.internal.derive_table")?,
-        derive_table_alias: std.meta.declared_use(s, "spatter.sqlite.internal.derive_table_alias")?,
-        derive_drop_table_sql: std.meta.declared_use(s, "spatter.sqlite.internal.derive_drop_table_sql")?,
-        assign_val: std.meta.declared_use(s, "spatter.internal.assign_val")?,
-        insert_req: std.meta.declared_use(s, "spatter.internal.insert_req")?,
-        insert_opt: std.meta.declared_use(s, "spatter.internal.insert_opt")?,
-        patch_field: std.meta.declared_use(s, "spatter.internal.patch_field")?,
-        patch_nullable: std.meta.declared_use(s, "spatter.internal.patch_nullable")?,
-        collect_patch_cells: std.meta.declared_use(s, "spatter.internal.collect_patch_cells")?,
-        sql_row: std.meta.declared_use(s, "sql.Row")?,
-        decode_at: std.meta.declared_use(s, "sql.internal.decode_at")?,
-        option: std.meta.declared_use(s, "std.Option")?,
-        vec: std.meta.declared_use(s, "std.Vec")?,
-    }
-}
-
-priv fn make_none_str_expr(
-    mut b: std.meta.Builder,
-    opt_def: std.meta.Def,
-    str_ty: std.meta.Ty,
-) -> std.meta.Expr {
-    std.meta.push_expr(
-        mut b,
-        std.meta.ExprNode.EnumInit {
-            ty: opt_def,
-            type_args: [str_ty],
-            variant: "None",
-            fields: [],
-        },
-    )
-}
-
-priv fn make_enum_unit_expr(
-    mut b: std.meta.Builder,
-    enum_def: std.meta.Def,
-    arg_ty: std.meta.Ty,
-    variant: str,
-) -> std.meta.Expr {
-    std.meta.push_expr(
-        mut b,
-        std.meta.ExprNode.EnumInit {
-            ty: enum_def,
-            type_args: [arg_ty],
-            variant: variant.clone(),
-            fields: [],
-        },
-    )
-}
-
-priv fn meta_param(move name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
-    std.meta.ParamSig {
-        name,
-        ty,
-        convention: std.meta.Convention.Read,
-        attrs: [],
-        refined: .None,
-    }
-}
-
-priv fn meta_fn(
-    move name: str,
-    move params: Vec<std.meta.ParamSig>,
-    return_type: std.meta.Ty,
-    body: std.meta.Expr,
-) -> std.meta.Item {
-    std.meta.Item.Fn {
-        name,
-        params,
-        return_type,
-        needs: [],
-        overflow: std.meta.OverflowMode.Default,
-        body,
-    }
-}
-
-/// Compile-time plan builder for `@derive(spatter.sqlite.Table)`.
 priv fn build_sqlite_table_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
-    let info = std.meta.def_info(s, s.target)
-    if info.name.is_empty() {
-        fail refuse("", "spatter.sqlite.Table requires a named struct")
-    }
-    if !info.type_args.is_empty() {
-        fail refuse(info.name, "spatter.sqlite.Table does not support generic structs")
-    }
-    let fields: Vec<std.meta.Field> = match info.shape {
-        .Struct { linear: true, .. } => fail refuse(info.name, "spatter.sqlite.Table does not support linear structs"),
-        .Struct { fields: fs, .. } => fs,
-        _ => fail refuse(info.name, "spatter.sqlite.Table can only be derived on a struct"),
-    }
-    if std.meta.is_positional(fields.view_of()) || fields.is_empty() {
-        fail refuse(info.name, "spatter.sqlite.Table requires a struct with at least one named field")
-    }
+    let (owner, fields) = spatter.internal.validate_target_struct(s, DIALECT_TRAIT)?
 
     let hdr_attrs = std.meta.def_attrs(s, s.target)
-    check_header_attrs(hdr_attrs, info.name)?
+    check_header_attrs(hdr_attrs, owner)?
 
     if !std.meta.has_attr(hdr_attrs, "name")? {
-        fail refuse(info.name, "spatter.sqlite.Table requires @spatter.sqlite.Table(name: \"...\")")
+        fail spatter.internal.derive_refuse(owner, "spatter.sqlite.Table requires @spatter.sqlite.Table(name: \"...\")")
     }
     let tname = std.meta.attr_str(hdr_attrs, "name", "")?
     if !spatter.is_valid_ident(tname) {
-        fail refuse(info.name, "invalid SQL table identifier `".concat(tname).concat("`"))
+        fail spatter.internal.derive_refuse(owner, "invalid SQL table identifier `".concat(tname).concat("`"))
     }
 
     let strict = std.meta.attr_bool(hdr_attrs, "strict")?
     let without_rowid = std.meta.attr_bool(hdr_attrs, "without_rowid")?
 
-    let planned: Vec<PlannedField> = Vec.with_capacity<PlannedField>(fields.len())
-    let explicit_pks: Vec<u64> = []
-    let id_idx: Option<u64> = .None
+    let planned: Vec<spatter.internal.PlannedTableField> = Vec.with_capacity<spatter.internal.PlannedTableField>(fields.len())
     for i in 0..fields.len() {
-        let pf = plan_field(s, fields[i], without_rowid)?
-        for prev in 0..planned.len() {
-            if planned[prev].col_name == pf.col_name {
-                fail refuse(fields[i].name, "duplicate SQL column name `".concat(pf.col_name).concat("`"))
-            }
-        }
-        if pf.explicit_pk {
-            explicit_pks.push(i)
-        }
-        if fields[i].name == "id" {
-            id_idx = .Some(i)
-        }
-        planned.push(move pf)
+        planned.push(plan_field(s, fields[i].clone(), without_rowid)?)
     }
 
-    let pk_idx: u64 = if explicit_pks.len() > 1 {
-        fail refuse(info.name, "spatter.sqlite.Table supports at most one @spatter.sqlite.Table(pk: true) field; use spatter.sqlite.with_primary_key for composite keys")
-    } else if explicit_pks.len() == 1 {
-        explicit_pks[0]
-    } else {
-        match id_idx {
-            .Some(idx) => {
-                planned[idx].schema_col.primary_key = true
-                planned[idx].schema_col.nullable = false
-                // In SQLite, an `INTEGER PRIMARY KEY` on a rowid table is an alias for `rowid`
-                // and auto-generates keys when omitted on INSERT.
-                if !without_rowid && planned[idx].schema_col.sql_type.eq_ignore_ascii_case("INTEGER") {
-                    planned[idx].has_db_default = true
-                }
-                idx
-            },
-            .None => fail refuse(info.name, "spatter.sqlite.Table requires an `id` field or @spatter.sqlite.Table(pk: true)"),
-        }
-    }
-
-    // In SQLite, any `INTEGER PRIMARY KEY` on a rowid table auto-generates rowids when omitted.
+    let pk_idx = spatter.internal.resolve_table_pk(mut planned, owner, DIALECT_TRAIT)?
+    // In SQLite, any `INTEGER PRIMARY KEY` on a rowid table aliases `rowid` and auto-generates keys on INSERT.
     if !without_rowid && planned[pk_idx].schema_col.sql_type.eq_ignore_ascii_case("INTEGER") {
         planned[pk_idx].has_db_default = true
     }
 
-    let schema_cols: Vec<spatter.SchemaColumn> = Vec.with_capacity<spatter.SchemaColumn>(planned.len())
-    for i in 0..planned.len() {
-        schema_cols.push(planned[i].schema_col.clone())
-    }
     let schema_tbl = spatter.SchemaTable {
         schema: .None,
         name: tname.clone(),
-        columns: move schema_cols,
+        columns: spatter.internal.extract_schema_cols(planned),
         strict,
         without_rowid,
     }
     let ddl_sql = try {
         create_table_sql(schema_tbl, true)?
     } catch {
-        _ => fail refuse(info.name, "failed to render SQLite CREATE TABLE DDL"),
+        _ => fail spatter.internal.derive_refuse(owner, "failed to render SQLite CREATE TABLE DDL"),
     }
 
-    let u = load_sqlite_uses(s)?
-    let b = std.meta.builder(s)
-
-    let str_ty = std.meta.push_ty(mut b, .Str)
-    let target_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
-    let sqlite_ty = std.meta.push_ty(mut b, .Named { def: u.sqlite, args: [] })
-    let opt_str_ty = std.meta.push_ty(mut b, .Named { def: u.option, args: [str_ty] })
-    let vec_str_ty = std.meta.push_ty(mut b, .Named { def: u.vec, args: [str_ty] })
-    let drop_opts_ty = std.meta.push_ty(mut b, .Named { def: u.drop_options, args: [] })
-    let assign_ty = std.meta.push_ty(mut b, .Named { def: u.assignment, args: [sqlite_ty] })
-    let vec_assign_ty = std.meta.push_ty(mut b, .Named { def: u.vec, args: [assign_ty] })
-
-    // Emitted companion struct handles: Item 0 = {T}.Cols, Item 1 = {T}.New, Item 2 = {T}.Patch
-    let cols_struct_def = std.meta.emitted_def(0)
-    let cols_struct_ty = std.meta.push_ty(mut b, .Emitted { item: 0 })
-    let new_struct_ty = std.meta.push_ty(mut b, .Emitted { item: 1 })
-    let patch_struct_ty = std.meta.push_ty(mut b, .Emitted { item: 2 })
-
-    let table_ty = std.meta.push_ty(
-        mut b,
-        .Named { def: u.table, args: [sqlite_ty, target_ty, new_struct_ty, patch_struct_ty] },
-    )
-
-    let pk_field_ty = planned[pk_idx].field.ty
-    let pk_col_ty = std.meta.push_ty(mut b, .Named { def: u.column, args: [sqlite_ty, pk_field_ty] })
-    let pk_col_name = planned[pk_idx].col_name.clone()
-
-    let schema_none_expr = make_none_str_expr(mut b, u.option, str_ty)
-    let p0 = std.meta.param(mut b, 0)
-    let p1 = std.meta.param(mut b, 1)
-
-    let cols_struct_fields: Vec<std.meta.StructField> = Vec.with_capacity<std.meta.StructField>(planned.len())
-    let new_struct_fields: Vec<std.meta.StructField> = Vec.with_capacity<std.meta.StructField>(planned.len())
-    let patch_struct_fields: Vec<std.meta.StructField> = Vec.with_capacity<std.meta.StructField>(planned.len())
-    let cols_inits: Vec<std.meta.FieldInit> = Vec.with_capacity<std.meta.FieldInit>(planned.len())
-    let alias_inits: Vec<std.meta.FieldInit> = Vec.with_capacity<std.meta.FieldInit>(planned.len())
-    let col_name_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(planned.len())
-    let val_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(planned.len())
-    let insert_cell_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(planned.len())
-    let patch_cell_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(planned.len())
-    let decode_inits: Vec<std.meta.FieldInit> = Vec.with_capacity<std.meta.FieldInit>(planned.len())
-
-    for i in 0..planned.len() {
-        let pf = planned[i]
-        let f = pf.field
-        let cname = pf.col_name.clone()
-        let col_ty = std.meta.push_ty(mut b, .Named { def: u.column, args: [sqlite_ty, f.ty] })
-
-        cols_struct_fields.push(std.meta.StructField { name: f.name.clone(), ty: col_ty })
-
-        let col_call: std.meta.Expr = quote { $(u.derive_col)::<$(f.ty)>($tname, $cname) }
-        cols_inits.push(std.meta.FieldInit { name: f.name.clone(), value: col_call })
-
-        let alias_call: std.meta.Expr = quote { $(u.derive_col_alias)::<$(f.ty)>($tname, $p0, $cname) }
-        alias_inits.push(std.meta.FieldInit { name: f.name.clone(), value: alias_call })
-
-        col_name_exprs.push(std.meta.str_lit(mut b, cname))
-
-        let fval: std.meta.Expr = quote { $p0.$(f.name) }
-        let assign_call: std.meta.Expr = quote { $(u.assign_val)::<$(sqlite_ty), $(f.ty)>($cname, $fval) }
-        val_exprs.push(assign_call)
-
-        // `{T}.New` field & `InsertRow` cell encoder
-        let has_def = pf.has_db_default
-        match pf.inner_opt_ty {
-            .Some(inner_ty) => {
-                let none_dflt = make_enum_unit_expr(mut b, u.option, inner_ty, "None")
-                new_struct_fields.push(std.meta.StructField {
-                    name: f.name.clone(),
-                    ty: f.ty,
-                    default: .Some(none_dflt),
-                })
-                let cell_call: std.meta.Expr = quote { $(u.insert_opt)::<$(inner_ty)>($cname, $fval, $has_def) }
-                insert_cell_exprs.push(cell_call)
-
-                let nfield_ty = std.meta.push_ty(mut b, .Named { def: u.nullable_field_enum, args: [inner_ty] })
-                let unch_dflt = make_enum_unit_expr(mut b, u.nullable_field_enum, inner_ty, "Unchanged")
-                patch_struct_fields.push(std.meta.StructField {
-                    name: f.name.clone(),
-                    ty: nfield_ty,
-                    default: .Some(unch_dflt),
-                })
-                let pcall: std.meta.Expr = quote { $(u.patch_nullable)::<$(inner_ty)>($cname, $fval) }
-                patch_cell_exprs.push(pcall)
-            },
-            .None => {
-                if has_def {
-                    let opt_fty = std.meta.push_ty(mut b, .Named { def: u.option, args: [f.ty] })
-                    let none_dflt = make_enum_unit_expr(mut b, u.option, f.ty, "None")
-                    new_struct_fields.push(std.meta.StructField {
-                        name: f.name.clone(),
-                        ty: opt_fty,
-                        default: .Some(none_dflt),
-                    })
-                    let cell_call: std.meta.Expr = quote { $(u.insert_opt)::<$(f.ty)>($cname, $fval, $has_def) }
-                    insert_cell_exprs.push(cell_call)
-                } else {
-                    new_struct_fields.push(std.meta.StructField {
-                        name: f.name.clone(),
-                        ty: f.ty,
-                    })
-                    let cell_call: std.meta.Expr = quote { $(u.insert_req)::<$(f.ty)>($cname, $fval) }
-                    insert_cell_exprs.push(cell_call)
-                }
-
-                let pfield_ty = std.meta.push_ty(mut b, .Named { def: u.field_enum, args: [f.ty] })
-                let unch_dflt = make_enum_unit_expr(mut b, u.field_enum, f.ty, "Unchanged")
-                patch_struct_fields.push(std.meta.StructField {
-                    name: f.name.clone(),
-                    ty: pfield_ty,
-                    default: .Some(unch_dflt),
-                })
-                let pcall: std.meta.Expr = quote { $(u.patch_field)::<$(f.ty)>($cname, $fval) }
-                patch_cell_exprs.push(pcall)
-            },
-        }
-
-        let slot = std.meta.u64_lit(mut b, i)
-        let dec_call: std.meta.Expr = quote { $(u.decode_at)::<$(f.ty)>($p0, $p1, $slot) }
-        let decoded: std.meta.Expr = quote { $dec_call? }
-        decode_inits.push(std.meta.FieldInit { name: f.name.clone(), value: decoded })
-    }
-
-    let col_names_body: std.meta.Expr = quote { [..$col_name_exprs] }
-    let cols_body: std.meta.Expr = quote { $cols_struct_def { ..$cols_inits } }
-    let as_alias_body: std.meta.Expr = quote { $cols_struct_def { ..$alias_inits } }
-    let table_body: std.meta.Expr = quote { $(u.derive_table)::<$(target_ty), $(new_struct_ty), $(patch_struct_ty)>($tname, $col_names_body) }
-    let table_as_body: std.meta.Expr = quote { $(u.derive_table_alias)::<$(target_ty), $(new_struct_ty), $(patch_struct_ty)>($tname, $p0, $col_names_body) }
-    let pk_body: std.meta.Expr = quote { $(u.derive_col)::<$(pk_field_ty)>($tname, $pk_col_name) }
-    let tname_body = std.meta.str_lit(mut b, tname)
-    let pkcol_body = std.meta.str_lit(mut b, pk_col_name)
-    let create_ddl_body = std.meta.str_lit(mut b, ddl_sql)
-    let drop_ddl_body: std.meta.Expr = quote { $(u.derive_drop_table_sql)($tname, $p0) }
-    let to_values_body: std.meta.Expr = quote { [..$val_exprs] }
-    let insert_cells_body: std.meta.Expr = quote { [..$insert_cell_exprs] }
-    let patch_opts_list: std.meta.Expr = quote { [..$patch_cell_exprs] }
-    let patch_cells_body: std.meta.Expr = quote { $(u.collect_patch_cells)($patch_opts_list) }
-    let decode_body = std.meta.quote_record(mut b, s.target, decode_inits)
-
-    let owner = info.name
-    let items: Vec<std.meta.Item> = []
-    // Item 0: {T}.Cols
-    items.push(std.meta.Item.Struct { name: owner.concat(".Cols"), fields: cols_struct_fields })
-    // Item 1: {T}.New
-    items.push(std.meta.Item.Struct { name: owner.concat(".New"), fields: new_struct_fields })
-    // Item 2: {T}.Patch
-    items.push(std.meta.Item.Struct { name: owner.concat(".Patch"), fields: patch_struct_fields })
-
-    items.push(meta_fn(owner.concat(".cols"), [], cols_struct_ty, cols_body))
-    items.push(meta_fn(owner.concat(".as_alias"), [meta_param("alias", str_ty)], cols_struct_ty, as_alias_body))
-    items.push(meta_fn(owner.concat(".table"), [], table_ty, table_body))
-    items.push(meta_fn(owner.concat(".table_as"), [meta_param("alias", str_ty)], table_ty, table_as_body))
-    items.push(meta_fn(owner.concat(".pk"), [], pk_col_ty, pk_body))
-    items.push(meta_fn(owner.concat(".table_name"), [], str_ty, tname_body))
-    items.push(meta_fn(owner.concat(".schema_name"), [], opt_str_ty, schema_none_expr))
-    items.push(meta_fn(owner.concat(".pk_column"), [], str_ty, pkcol_body))
-    items.push(meta_fn(owner.concat(".column_names"), [], vec_str_ty, col_names_body))
-    items.push(meta_fn(owner.concat(".create_table_sql"), [], str_ty, create_ddl_body))
-    items.push(meta_fn(
-        owner.concat(".drop_table_sql"),
-        [meta_param("opts", drop_opts_ty)],
-        str_ty,
-        drop_ddl_body,
-    ))
-    items.push(meta_fn(owner.concat(".to_values"), [meta_param("row", target_ty)], vec_assign_ty, to_values_body))
-
-    // impl spatter.sqlite.Table for {T}
-    items.push(std.meta.Item.Impl {
-        trait_def: s.trait_def,
-        self_type: target_ty,
-        fns: [
-            std.meta.ImplFn { name: "sqlite_create_table_sql", overflow: .Default, body: create_ddl_body },
-            std.meta.ImplFn { name: "sqlite_drop_table_sql", overflow: .Default, body: drop_ddl_body },
-        ],
-    })
-
-    // impl spatter.TableMeta for {T}
-    items.push(std.meta.Item.Impl {
-        trait_def: u.spatter_table,
-        self_type: target_ty,
-        fns: [
-            std.meta.ImplFn { name: "table_name", overflow: .Default, body: tname_body },
-            std.meta.ImplFn { name: "schema_name", overflow: .Default, body: schema_none_expr },
-            std.meta.ImplFn { name: "column_names", overflow: .Default, body: col_names_body },
-            std.meta.ImplFn { name: "pk_column", overflow: .Default, body: pkcol_body },
-        ],
-    })
-
-    // impl sql.Row for {T}
-    items.push(std.meta.Item.Impl {
-        trait_def: u.sql_row,
-        self_type: target_ty,
-        fns: [
-            std.meta.ImplFn { name: "columns", overflow: .Default, body: col_names_body },
-            std.meta.ImplFn { name: "from_indexed", overflow: .Default, body: decode_body },
-        ],
-    })
-
-    // impl spatter.InsertRow for {T}.New
-    items.push(std.meta.Item.Impl {
-        trait_def: u.insert_row_trait,
-        self_type: new_struct_ty,
-        fns: [
-            std.meta.ImplFn { name: "to_insert_cells", overflow: .Default, body: insert_cells_body },
-        ],
-    })
-
-    // impl spatter.PatchRow for {T}.Patch
-    items.push(std.meta.Item.Impl {
-        trait_def: u.patch_row_trait,
-        self_type: patch_struct_ty,
-        fns: [
-            std.meta.ImplFn { name: "to_patch_cells", overflow: .Default, body: patch_cells_body },
-        ],
-    })
-
-    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+    spatter.internal.emit_table_derive_plan(
+        s,
+        owner,
+        tname,
+        .None,
+        ddl_sql,
+        planned,
+        pk_idx,
+        spatter.internal.DialectDeriveSpec {
+            dialect_path: "spatter.sqlite.Sqlite",
+            drop_sql_path: "spatter.sqlite.internal.derive_drop_table_sql",
+            create_fn_name: "sqlite_create_table_sql",
+            drop_fn_name: "sqlite_drop_table_sql",
+        },
+    )?
 }
 
 /// Deriver entry point referenced by `@deriver(spatter.sqlite.derive_table, ...)` on `spatter.sqlite.Table`.

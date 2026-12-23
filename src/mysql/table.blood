@@ -53,46 +53,9 @@ pub struct TableAttrs {
     pub check: str = "",
 }
 
-/// Internal helper referenced by `@derive(spatter.mysql.Table)` to build table-qualified columns.
-@inline
-pub fn spatter.mysql.internal.derive_col<T>(
-    table: str,
-    col_name: str,
-) -> spatter.Column<Mysql, T> from {} {
-    spatter.Column.from_parts<Mysql, T>(.None, table, .None, col_name)
-}
-
-/// Internal helper referenced by `@derive(spatter.mysql.Table)` to build alias-qualified columns.
-@inline
-pub fn spatter.mysql.internal.derive_col_alias<T>(
-    table: str,
-    alias: str,
-    col_name: str,
-) -> spatter.Column<Mysql, T> from {} {
-    spatter.Column.from_parts<Mysql, T>(.None, table, .Some(alias.clone()), col_name)
-}
-
-/// Internal helper referenced by `@derive(spatter.mysql.Table)` to build `spatter.Table<Mysql, T, N, P>`.
-@inline
-pub fn spatter.mysql.internal.derive_table<T, N, P>(
-    table: str,
-    columns: [str],
-) -> spatter.Table<Mysql, T, N, P> from {} {
-    spatter.Table.from_parts<Mysql, T, N, P>(.None, table, .None, columns)
-}
-
-/// Internal helper referenced by `@derive(spatter.mysql.Table)` to build an aliased `spatter.Table<Mysql, T, N, P>`.
-@inline
-pub fn spatter.mysql.internal.derive_table_alias<T, N, P>(
-    table: str,
-    alias: str,
-    columns: [str],
-) -> spatter.Table<Mysql, T, N, P> from {} {
-    spatter.Table.from_parts<Mysql, T, N, P>(.None, table, .Some(alias.clone()), columns)
-}
-
 /// Internal helper referenced by `@derive(spatter.mysql.Table)` for `drop_table_sql`.
 pub fn spatter.mysql.internal.derive_drop_table_sql(
+    _schema: Option<str>,
     table: str,
     opts: spatter.DropOptions,
 ) -> str from {} {
@@ -142,10 +105,10 @@ pub fn spatter.mysql.internal.derive_drop_table_sql(
         spatter.InsertRow,
         spatter.PatchCell,
         spatter.PatchRow,
-        spatter.mysql.internal.derive_col,
-        spatter.mysql.internal.derive_col_alias,
-        spatter.mysql.internal.derive_table,
-        spatter.mysql.internal.derive_table_alias,
+        spatter.internal.derive_col,
+        spatter.internal.derive_col_alias,
+        spatter.internal.derive_table,
+        spatter.internal.derive_table_alias,
         spatter.mysql.internal.derive_drop_table_sql,
         spatter.internal.assign_val,
         spatter.internal.insert_req,

@@ -47,48 +47,6 @@ pub struct TableAttrs {
     pub check: str = "",
 }
 
-/// Internal helper referenced by `@derive(spatter.pg.Table)` to build table-qualified columns.
-@inline
-pub fn spatter.pg.internal.derive_col<T>(
-    schema: Option<str>,
-    table: str,
-    col_name: str,
-) -> spatter.Column<Pg, T> from {} {
-    spatter.Column.from_parts<Pg, T>(schema, table, .None, col_name)
-}
-
-/// Internal helper referenced by `@derive(spatter.pg.Table)` to build alias-qualified columns.
-@inline
-pub fn spatter.pg.internal.derive_col_alias<T>(
-    schema: Option<str>,
-    table: str,
-    alias: str,
-    col_name: str,
-) -> spatter.Column<Pg, T> from {} {
-    spatter.Column.from_parts<Pg, T>(schema, table, .Some(alias.clone()), col_name)
-}
-
-/// Internal helper referenced by `@derive(spatter.pg.Table)` to build `spatter.Table<Pg, T, N, P>`.
-@inline
-pub fn spatter.pg.internal.derive_table<T, N, P>(
-    schema: Option<str>,
-    table: str,
-    columns: [str],
-) -> spatter.Table<Pg, T, N, P> from {} {
-    spatter.Table.from_parts<Pg, T, N, P>(schema, table, .None, columns)
-}
-
-/// Internal helper referenced by `@derive(spatter.pg.Table)` to build an aliased `spatter.Table<Pg, T, N, P>`.
-@inline
-pub fn spatter.pg.internal.derive_table_alias<T, N, P>(
-    schema: Option<str>,
-    table: str,
-    alias: str,
-    columns: [str],
-) -> spatter.Table<Pg, T, N, P> from {} {
-    spatter.Table.from_parts<Pg, T, N, P>(schema, table, .Some(alias.clone()), columns)
-}
-
 /// Internal helper referenced by `@derive(spatter.pg.Table)` for `drop_table_sql`.
 pub fn spatter.pg.internal.derive_drop_table_sql(
     schema: Option<str>,
@@ -146,10 +104,10 @@ pub fn spatter.pg.internal.derive_drop_table_sql(
         spatter.InsertRow,
         spatter.PatchCell,
         spatter.PatchRow,
-        spatter.pg.internal.derive_col,
-        spatter.pg.internal.derive_col_alias,
-        spatter.pg.internal.derive_table,
-        spatter.pg.internal.derive_table_alias,
+        spatter.internal.derive_col,
+        spatter.internal.derive_col_alias,
+        spatter.internal.derive_table,
+        spatter.internal.derive_table_alias,
         spatter.pg.internal.derive_drop_table_sql,
         spatter.internal.assign_val,
         spatter.internal.insert_req,
