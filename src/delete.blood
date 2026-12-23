@@ -17,7 +17,7 @@ pub struct Delete<D, T> {
 }
 
 /// Start a `DELETE FROM` targeting `table` (e.g. `spatter.delete(User.table())`).
-pub fn delete<D, T>(table: Table<D, T>) -> Delete<D, T> from {} {
+pub fn delete<D, T, N, P>(table: Table<D, T, N, P>) -> Delete<D, T> from {} {
     Delete {
         table: table.to_ref(),
         table_cols: table.columns.clone(),

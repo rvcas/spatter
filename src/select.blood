@@ -89,7 +89,7 @@ pub struct Select<D, T> {
 ///
 /// Infers both dialect `D` and row type `T` directly from `table` (e.g. `spatter.select(User.table())`
 /// or `spatter.select(User.table_as("u"))`).
-pub fn select<D, T>(table: Table<D, T>) -> Select<D, T> from {} {
+pub fn select<D, T, N, P>(table: Table<D, T, N, P>) -> Select<D, T> from {} {
     let qual = table.qualifier()
     let projs: Vec<SelectItem<D>> = if table.columns.is_empty() {
         [select_star<D>(.Some(qual))]
@@ -123,7 +123,7 @@ pub fn select<D, T>(table: Table<D, T>) -> Select<D, T> from {} {
 /// Start a `SELECT` with explicit projection items from `table`.
 ///
 /// Decode custom DTO projections via `.to_sql()?.all<MyDto>()?` / `.one<MyDto>()?` / `.opt<MyDto>()?`.
-pub fn select_cols<D, S>(table: Table<D, S>, cols: [SelectItem<D>]) -> Select<D, sql.Record> from {} {
+pub fn select_cols<D, S, N, P>(table: Table<D, S, N, P>, cols: [SelectItem<D>]) -> Select<D, sql.Record> from {} {
     let projs: Vec<SelectItem<D>> = Vec.with_capacity<SelectItem<D>>(cols.len())
     for i in 0..cols.len() {
         projs.push(cols[i].clone())
@@ -148,7 +148,7 @@ pub fn select_cols<D, S>(table: Table<D, S>, cols: [SelectItem<D>]) -> Select<D,
 }
 
 /// Start a `SELECT` projecting a single typed scalar expression `Expr<D, T>` (such as `spatter.count_all()`).
-pub fn select_scalar<D, S, T>(table: Table<D, S>, expr: Expr<D, T>) -> Select<D, T> from {} {
+pub fn select_scalar<D, S, N, P, T>(table: Table<D, S, N, P>, expr: Expr<D, T>) -> Select<D, T> from {} {
     Select {
         ctes: [],
         distinct: false,
@@ -200,35 +200,35 @@ pub fn Select.distinct_on<D: SupportsDistinctOn, T>(move s: Select<D, T>, cols: 
 }
 
 /// Append an `INNER JOIN <table> ON <cond>`.
-pub fn Select.inner_join<D, T, J>(move s: Select<D, T>, table: Table<D, J>, on: Expr<D, bool>) -> Select<D, T> from {} {
+pub fn Select.inner_join<D, T, J, JN, JP>(move s: Select<D, T>, table: Table<D, J, JN, JP>, on: Expr<D, bool>) -> Select<D, T> from {} {
     let out = move s
     out.joins.push(JoinClause { kind: .Inner, table: table.to_ref(), on: .Some(expr_frag(on)) })
     out
 }
 
 /// Append a `LEFT JOIN <table> ON <cond>`.
-pub fn Select.left_join<D, T, J>(move s: Select<D, T>, table: Table<D, J>, on: Expr<D, bool>) -> Select<D, T> from {} {
+pub fn Select.left_join<D, T, J, JN, JP>(move s: Select<D, T>, table: Table<D, J, JN, JP>, on: Expr<D, bool>) -> Select<D, T> from {} {
     let out = move s
     out.joins.push(JoinClause { kind: .Left, table: table.to_ref(), on: .Some(expr_frag(on)) })
     out
 }
 
 /// Append a `RIGHT JOIN <table> ON <cond>`.
-pub fn Select.right_join<D, T, J>(move s: Select<D, T>, table: Table<D, J>, on: Expr<D, bool>) -> Select<D, T> from {} {
+pub fn Select.right_join<D, T, J, JN, JP>(move s: Select<D, T>, table: Table<D, J, JN, JP>, on: Expr<D, bool>) -> Select<D, T> from {} {
     let out = move s
     out.joins.push(JoinClause { kind: .Right, table: table.to_ref(), on: .Some(expr_frag(on)) })
     out
 }
 
 /// Append a `FULL OUTER JOIN <table> ON <cond>`.
-pub fn Select.full_join<D, T, J>(move s: Select<D, T>, table: Table<D, J>, on: Expr<D, bool>) -> Select<D, T> from {} {
+pub fn Select.full_join<D, T, J, JN, JP>(move s: Select<D, T>, table: Table<D, J, JN, JP>, on: Expr<D, bool>) -> Select<D, T> from {} {
     let out = move s
     out.joins.push(JoinClause { kind: .Full, table: table.to_ref(), on: .Some(expr_frag(on)) })
     out
 }
 
 /// Append a `CROSS JOIN <table>`.
-pub fn Select.cross_join<D, T, J>(move s: Select<D, T>, table: Table<D, J>) -> Select<D, T> from {} {
+pub fn Select.cross_join<D, T, J, JN, JP>(move s: Select<D, T>, table: Table<D, J, JN, JP>) -> Select<D, T> from {} {
     let out = move s
     out.joins.push(JoinClause { kind: .Cross, table: table.to_ref(), on: .None })
     out

@@ -1,4 +1,8 @@
 /// Compile-time `@derive(spatter.pg.Table)` implementation using `std.meta`.
+///
+/// Emits `{T}.Cols`, `{T}.New` (`impl spatter.InsertRow`), `{T}.Patch` (`impl spatter.PatchRow`),
+/// typed `{T}.table()` / `{T}.table_as(alias)`, PostgreSQL DDL helpers, `impl spatter.TableMeta`,
+/// and `impl sql.Row`.
 namespace spatter.pg
 
 priv const MAX_COL_TYPE_LEN: u64 = 128
@@ -24,6 +28,20 @@ priv fn single_type_arg(
         return .Some(info.type_args[0])
     }
     .None
+}
+
+priv fn option_inner_ty(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Ty> {
+    if ty.id >= s.types.len() { return .None }
+    match s.types[ty.id] {
+        .Named { def, args } => {
+            if def_canonical_path(s, def) == "std.Option" {
+                single_type_arg(s, def, args)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
 }
 
 priv fn scalar_supported(k: std.meta.Scalar) -> bool {
@@ -201,6 +219,8 @@ priv struct PlannedField {
     priv col_name: str,
     priv schema_col: spatter.SchemaColumn,
     priv explicit_pk: bool,
+    priv has_db_default: bool,
+    priv inner_opt_ty: Option<std.meta.Ty>,
 }
 
 priv fn parse_field_meta(s: std.meta.Schema, f: std.meta.Field) -> PlannedField fails { std.meta.Refused } {
@@ -314,6 +334,9 @@ priv fn parse_field_meta(s: std.meta.Schema, f: std.meta.Field) -> PlannedField 
         .None
     }
 
+    let has_db_default = serial || identity || (default_sql is .Some(_))
+    let inner_opt_ty = option_inner_ty(s, f.ty)
+
     PlannedField {
         field: f.clone(),
         col_name: col_name.clone(),
@@ -329,6 +352,8 @@ priv fn parse_field_meta(s: std.meta.Schema, f: std.meta.Field) -> PlannedField 
             check_sql,
         },
         explicit_pk: pk,
+        has_db_default,
+        inner_opt_ty,
     }
 }
 
@@ -339,12 +364,21 @@ priv struct PgUses {
     priv assignment: std.meta.Def,
     priv drop_options: std.meta.Def,
     priv spatter_table: std.meta.Def,
+    priv field_enum: std.meta.Def,
+    priv nullable_field_enum: std.meta.Def,
+    priv insert_row_trait: std.meta.Def,
+    priv patch_row_trait: std.meta.Def,
     priv derive_col: std.meta.Def,
     priv derive_col_alias: std.meta.Def,
     priv derive_table: std.meta.Def,
     priv derive_table_alias: std.meta.Def,
     priv derive_drop_table_sql: std.meta.Def,
     priv assign_val: std.meta.Def,
+    priv insert_req: std.meta.Def,
+    priv insert_opt: std.meta.Def,
+    priv patch_field: std.meta.Def,
+    priv patch_nullable: std.meta.Def,
+    priv collect_patch_cells: std.meta.Def,
     priv sql_row: std.meta.Def,
     priv decode_at: std.meta.Def,
     priv option: std.meta.Def,
@@ -359,12 +393,21 @@ priv fn load_pg_uses(s: std.meta.Schema) -> PgUses fails { std.meta.Refused } {
         assignment: std.meta.declared_use(s, "spatter.Assignment")?,
         drop_options: std.meta.declared_use(s, "spatter.DropOptions")?,
         spatter_table: std.meta.declared_use(s, "spatter.TableMeta")?,
+        field_enum: std.meta.declared_use(s, "spatter.Field")?,
+        nullable_field_enum: std.meta.declared_use(s, "spatter.NullableField")?,
+        insert_row_trait: std.meta.declared_use(s, "spatter.InsertRow")?,
+        patch_row_trait: std.meta.declared_use(s, "spatter.PatchRow")?,
         derive_col: std.meta.declared_use(s, "spatter.pg.internal.derive_col")?,
         derive_col_alias: std.meta.declared_use(s, "spatter.pg.internal.derive_col_alias")?,
         derive_table: std.meta.declared_use(s, "spatter.pg.internal.derive_table")?,
         derive_table_alias: std.meta.declared_use(s, "spatter.pg.internal.derive_table_alias")?,
         derive_drop_table_sql: std.meta.declared_use(s, "spatter.pg.internal.derive_drop_table_sql")?,
         assign_val: std.meta.declared_use(s, "spatter.internal.assign_val")?,
+        insert_req: std.meta.declared_use(s, "spatter.internal.insert_req")?,
+        insert_opt: std.meta.declared_use(s, "spatter.internal.insert_opt")?,
+        patch_field: std.meta.declared_use(s, "spatter.internal.patch_field")?,
+        patch_nullable: std.meta.declared_use(s, "spatter.internal.patch_nullable")?,
+        collect_patch_cells: std.meta.declared_use(s, "spatter.internal.collect_patch_cells")?,
         sql_row: std.meta.declared_use(s, "sql.Row")?,
         decode_at: std.meta.declared_use(s, "sql.internal.decode_at")?,
         option: std.meta.declared_use(s, "std.Option")?,
@@ -401,6 +444,23 @@ priv fn make_opt_str_expr(
             },
         ),
     }
+}
+
+priv fn make_enum_unit_expr(
+    mut b: std.meta.Builder,
+    enum_def: std.meta.Def,
+    arg_ty: std.meta.Ty,
+    variant: str,
+) -> std.meta.Expr {
+    std.meta.push_expr(
+        mut b,
+        std.meta.ExprNode.EnumInit {
+            ty: enum_def,
+            type_args: [arg_ty],
+            variant: variant.clone(),
+            fields: [],
+        },
+    )
 }
 
 priv fn meta_param(move name: str, ty: std.meta.Ty) -> std.meta.ParamSig {
@@ -509,34 +569,41 @@ priv fn build_pg_table_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { s
     let target_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
     let opt_str_ty = std.meta.push_ty(mut b, .Named { def: u.option, args: [str_ty] })
     let vec_str_ty = std.meta.push_ty(mut b, .Named { def: u.vec, args: [str_ty] })
-    let table_ty = std.meta.push_ty(mut b, .Named { def: u.table, args: [pg_ty, target_ty] })
+    let cols_struct_ty = std.meta.push_ty(mut b, .Emitted { item: 0 })
+    let cols_struct_def = std.meta.emitted_def(0)
+    let new_struct_ty = std.meta.push_ty(mut b, .Emitted { item: 1 })
+    let patch_struct_ty = std.meta.push_ty(mut b, .Emitted { item: 2 })
+    let table_ty = std.meta.push_ty(mut b, .Named { def: u.table, args: [pg_ty, target_ty, new_struct_ty, patch_struct_ty] })
     let assign_ty = std.meta.push_ty(mut b, .Named { def: u.assignment, args: [pg_ty] })
     let vec_assign_ty = std.meta.push_ty(mut b, .Named { def: u.vec, args: [assign_ty] })
     let pk_field_ty = planned[pk_idx].field.ty
     let pk_col_ty = std.meta.push_ty(mut b, .Named { def: u.column, args: [pg_ty, pk_field_ty] })
-    let cols_struct_ty = std.meta.push_ty(mut b, .Emitted { item: 0 })
-    let cols_struct_def = std.meta.emitted_def(0)
 
     let p0 = std.meta.param(mut b, 0u32)
     let p1 = std.meta.param(mut b, 1u32)
 
     let schema_opt_expr = make_opt_str_expr(mut b, u.option, str_ty, hdr.schema_name)
 
-    let struct_fields: Vec<std.meta.StructField> = Vec.with_capacity<std.meta.StructField>(planned.len())
+    let cols_struct_fields: Vec<std.meta.StructField> = Vec.with_capacity<std.meta.StructField>(planned.len())
+    let new_struct_fields: Vec<std.meta.StructField> = Vec.with_capacity<std.meta.StructField>(planned.len())
+    let patch_struct_fields: Vec<std.meta.StructField> = Vec.with_capacity<std.meta.StructField>(planned.len())
     let cols_inits: Vec<std.meta.FieldInit> = Vec.with_capacity<std.meta.FieldInit>(planned.len())
     let alias_inits: Vec<std.meta.FieldInit> = Vec.with_capacity<std.meta.FieldInit>(planned.len())
     let col_name_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(planned.len())
     let val_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(planned.len())
+    let insert_cell_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(planned.len())
+    let patch_cell_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(planned.len())
     let decode_inits: Vec<std.meta.FieldInit> = Vec.with_capacity<std.meta.FieldInit>(planned.len())
 
     let tname = hdr.table_name.clone()
     let pk_col_name = planned[pk_idx].col_name.clone()
 
     for i in 0..planned.len() {
-        let f = planned[i].field.clone()
-        let cname = planned[i].col_name.clone()
+        let pf = planned[i].clone()
+        let f = pf.field
+        let cname = pf.col_name
         let fcol_ty = std.meta.push_ty(mut b, .Named { def: u.column, args: [pg_ty, f.ty] })
-        struct_fields.push(std.meta.StructField { name: f.name.clone(), ty: fcol_ty })
+        cols_struct_fields.push(std.meta.StructField { name: f.name.clone(), ty: fcol_ty })
 
         let col_call: std.meta.Expr = quote { $(u.derive_col)::<$(f.ty)>($schema_opt_expr, $tname, $cname) }
         cols_inits.push(std.meta.FieldInit { name: f.name.clone(), value: col_call })
@@ -550,6 +617,66 @@ priv fn build_pg_table_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { s
         let assign_call: std.meta.Expr = quote { $(u.assign_val)::<$(pg_ty), $(f.ty)>($cname, $fval) }
         val_exprs.push(assign_call)
 
+        // `{T}.New` field & `InsertRow` cell encoder
+        let has_def = pf.has_db_default
+        match pf.inner_opt_ty {
+            .Some(inner_ty) => {
+                // Nullable field `Option<Inner>` -> optional on insert with default `.None`.
+                let none_dflt = make_enum_unit_expr(mut b, u.option, inner_ty, "None")
+                new_struct_fields.push(std.meta.StructField {
+                    name: f.name.clone(),
+                    ty: f.ty,
+                    default: .Some(none_dflt),
+                })
+                let cell_call: std.meta.Expr = quote { $(u.insert_opt)::<$(inner_ty)>($cname, $fval, $has_def) }
+                insert_cell_exprs.push(cell_call)
+
+                // `{T}.Patch` field -> `spatter.NullableField<Inner> = .Unchanged`
+                let nfield_ty = std.meta.push_ty(mut b, .Named { def: u.nullable_field_enum, args: [inner_ty] })
+                let unch_dflt = make_enum_unit_expr(mut b, u.nullable_field_enum, inner_ty, "Unchanged")
+                patch_struct_fields.push(std.meta.StructField {
+                    name: f.name.clone(),
+                    ty: nfield_ty,
+                    default: .Some(unch_dflt),
+                })
+                let pcall: std.meta.Expr = quote { $(u.patch_nullable)::<$(inner_ty)>($cname, $fval) }
+                patch_cell_exprs.push(pcall)
+            },
+            .None => {
+                if has_def {
+                    // Serial / identity / default_sql -> `Option<FieldTy> = .None` on insert.
+                    let opt_fty = std.meta.push_ty(mut b, .Named { def: u.option, args: [f.ty] })
+                    let none_dflt = make_enum_unit_expr(mut b, u.option, f.ty, "None")
+                    new_struct_fields.push(std.meta.StructField {
+                        name: f.name.clone(),
+                        ty: opt_fty,
+                        default: .Some(none_dflt),
+                    })
+                    let cell_call: std.meta.Expr = quote { $(u.insert_opt)::<$(f.ty)>($cname, $fval, $has_def) }
+                    insert_cell_exprs.push(cell_call)
+                } else {
+                    // Non-null, no default -> REQUIRED on `{T}.New`.
+                    new_struct_fields.push(std.meta.StructField {
+                        name: f.name.clone(),
+                        ty: f.ty,
+                    })
+                    let cell_call: std.meta.Expr = quote { $(u.insert_req)::<$(f.ty)>($cname, $fval) }
+                    insert_cell_exprs.push(cell_call)
+                }
+
+                // `{T}.Patch` field -> `spatter.Field<FieldTy> = .Unchanged` (no `.Clear` variant!)
+                let pfield_ty = std.meta.push_ty(mut b, .Named { def: u.field_enum, args: [f.ty] })
+                let unch_dflt = make_enum_unit_expr(mut b, u.field_enum, f.ty, "Unchanged")
+                patch_struct_fields.push(std.meta.StructField {
+                    name: f.name.clone(),
+                    ty: pfield_ty,
+                    default: .Some(unch_dflt),
+                })
+                let pcall: std.meta.Expr = quote { $(u.patch_field)::<$(f.ty)>($cname, $fval) }
+                patch_cell_exprs.push(pcall)
+            },
+        }
+
         let slot = std.meta.u64_lit(mut b, i)
         let dec_call: std.meta.Expr = quote { $(u.decode_at)::<$(f.ty)>($p0, $p1, $slot) }
         let decoded: std.meta.Expr = quote { $dec_call? }
@@ -559,20 +686,28 @@ priv fn build_pg_table_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { s
     let col_names_body: std.meta.Expr = quote { [..$col_name_exprs] }
     let cols_body: std.meta.Expr = quote { $cols_struct_def { ..$cols_inits } }
     let as_alias_body: std.meta.Expr = quote { $cols_struct_def { ..$alias_inits } }
-    let table_body: std.meta.Expr = quote { $(u.derive_table)::<$(target_ty)>($schema_opt_expr, $tname, $col_names_body) }
-    let table_as_body: std.meta.Expr = quote { $(u.derive_table_alias)::<$(target_ty)>($schema_opt_expr, $tname, $p0, $col_names_body) }
+    let table_body: std.meta.Expr = quote { $(u.derive_table)::<$(target_ty), $(new_struct_ty), $(patch_struct_ty)>($schema_opt_expr, $tname, $col_names_body) }
+    let table_as_body: std.meta.Expr = quote { $(u.derive_table_alias)::<$(target_ty), $(new_struct_ty), $(patch_struct_ty)>($schema_opt_expr, $tname, $p0, $col_names_body) }
     let pk_body: std.meta.Expr = quote { $(u.derive_col)::<$(pk_field_ty)>($schema_opt_expr, $tname, $pk_col_name) }
     let tname_body = std.meta.str_lit(mut b, tname)
     let pkcol_body = std.meta.str_lit(mut b, pk_col_name)
     let create_ddl_body = std.meta.str_lit(mut b, ddl_sql)
     let drop_ddl_body: std.meta.Expr = quote { $(u.derive_drop_table_sql)($schema_opt_expr, $tname, $p0) }
     let to_values_body: std.meta.Expr = quote { [..$val_exprs] }
+    let insert_cells_body: std.meta.Expr = quote { [..$insert_cell_exprs] }
+    let patch_opts_list: std.meta.Expr = quote { [..$patch_cell_exprs] }
+    let patch_cells_body: std.meta.Expr = quote { $(u.collect_patch_cells)($patch_opts_list) }
     let decode_body = std.meta.quote_record(mut b, s.target, decode_inits)
 
     let owner = info.name
     let items: Vec<std.meta.Item> = []
     // Item 0: {T}.Cols
-    items.push(std.meta.Item.Struct { name: owner.concat(".Cols"), fields: struct_fields })
+    items.push(std.meta.Item.Struct { name: owner.concat(".Cols"), fields: cols_struct_fields })
+    // Item 1: {T}.New
+    items.push(std.meta.Item.Struct { name: owner.concat(".New"), fields: new_struct_fields })
+    // Item 2: {T}.Patch
+    items.push(std.meta.Item.Struct { name: owner.concat(".Patch"), fields: patch_struct_fields })
+
     items.push(meta_fn(owner.concat(".cols"), [], cols_struct_ty, cols_body))
     items.push(meta_fn(owner.concat(".as_alias"), [meta_param("alias", str_ty)], cols_struct_ty, as_alias_body))
     items.push(meta_fn(owner.concat(".table"), [], table_ty, table_body))
@@ -596,13 +731,12 @@ priv fn build_pg_table_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { s
         trait_def: s.trait_def,
         self_type: target_ty,
         fns: [
-            std.meta.ImplFn { name: "pg_table", overflow: .Default, body: table_body },
             std.meta.ImplFn { name: "pg_create_table_sql", overflow: .Default, body: create_ddl_body },
             std.meta.ImplFn { name: "pg_drop_table_sql", overflow: .Default, body: drop_ddl_body },
         ],
     })
 
-    // impl spatter.Table for {T}
+    // impl spatter.TableMeta for {T}
     items.push(std.meta.Item.Impl {
         trait_def: u.spatter_table,
         self_type: target_ty,
@@ -621,6 +755,24 @@ priv fn build_pg_table_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { s
         fns: [
             std.meta.ImplFn { name: "columns", overflow: .Default, body: col_names_body },
             std.meta.ImplFn { name: "from_indexed", overflow: .Default, body: decode_body },
+        ],
+    })
+
+    // impl spatter.InsertRow for {T}.New
+    items.push(std.meta.Item.Impl {
+        trait_def: u.insert_row_trait,
+        self_type: new_struct_ty,
+        fns: [
+            std.meta.ImplFn { name: "to_insert_cells", overflow: .Default, body: insert_cells_body },
+        ],
+    })
+
+    // impl spatter.PatchRow for {T}.Patch
+    items.push(std.meta.Item.Impl {
+        trait_def: u.patch_row_trait,
+        self_type: patch_struct_ty,
+        fns: [
+            std.meta.ImplFn { name: "to_patch_cells", overflow: .Default, body: patch_cells_body },
         ],
     })
 

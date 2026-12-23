@@ -64,13 +64,13 @@ impl spatter.SupportsRegex for Pg {
     fn regex_supported() -> bool { true }
 }
 
-/// Construct a programmatic PostgreSQL `spatter.Table<Pg, sql.Record>` (e.g. for CTEs or ad-hoc tables).
-pub fn table(name: str) -> spatter.Table<Pg, sql.Record> from {} {
+/// Construct a programmatic PostgreSQL `spatter.Table<Pg, sql.Record, NoModel, NoModel>` (e.g. for CTEs or ad-hoc tables).
+pub fn table(name: str) -> spatter.Table<Pg, sql.Record, spatter.NoModel, spatter.NoModel> from {} {
     spatter.Table.new<Pg, sql.Record>(name)
 }
 
-/// Construct a schema-qualified programmatic PostgreSQL `spatter.Table<Pg, sql.Record>`.
-pub fn table_in_schema(schema: str, name: str) -> spatter.Table<Pg, sql.Record> from {} {
+/// Construct a schema-qualified programmatic PostgreSQL `spatter.Table<Pg, sql.Record, NoModel, NoModel>`.
+pub fn table_in_schema(schema: str, name: str) -> spatter.Table<Pg, sql.Record, spatter.NoModel, spatter.NoModel> from {} {
     spatter.Table.with_schema<Pg, sql.Record>(schema, name)
 }
 

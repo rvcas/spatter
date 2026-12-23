@@ -3,10 +3,12 @@
 ///
 /// Deriving `spatter.pg.Table` on a struct emits:
 /// - `{T}.Cols` with phantom-typed `spatter.Column<spatter.pg.Pg, FieldTy>` fields
+/// - `{T}.New` with required vs optional/defaulted fields (`impl spatter.InsertRow`)
+/// - `{T}.Patch` with `Field<T>` / `NullableField<T>` defaulting to `.Unchanged` (`impl spatter.PatchRow`)
 /// - `{T}.cols()` and `{T}.as_alias(alias)`
-/// - `{T}.table()` and `{T}.table_as(alias)`
+/// - `{T}.table()` and `{T}.table_as(alias)` returning `spatter.Table<Pg, T, {T}.New, {T}.Patch>`
 /// - `{T}.pk()`, `{T}.table_name()`, `{T}.schema_name()`, `{T}.pk_column()`, `{T}.column_names()`
-/// - `{T}.create_table_sql()` and `{T}.drop_table_sql(if_exists, cascade)`
+/// - `{T}.create_table_sql()` and `{T}.drop_table_sql(opts)`
 /// - `{T}.to_values(row)` returning `Vec<spatter.Assignment<spatter.pg.Pg>>`
 /// - `impl spatter.pg.Table for {T}`, `impl spatter.TableMeta for {T}`, and `impl sql.Row for {T}`
 namespace spatter.pg
@@ -21,10 +23,10 @@ namespace spatter.pg
 /// - `pk`: marks this field as the primary key (defaults to a field named `id`).
 /// - `column`: explicit SQL column name (defaults to the Blood field name).
 /// - `unique`: emits `UNIQUE` on this column in `create_table_sql`.
-/// - `serial`: maps integer PKs to PostgreSQL `SMALLSERIAL` / `SERIAL` / `BIGSERIAL`.
-/// - `identity`: emits `GENERATED ALWAYS AS IDENTITY`.
+/// - `serial`: maps integer PKs to PostgreSQL `SMALLSERIAL` / `SERIAL` / `BIGSERIAL` (optional on insert).
+/// - `identity`: emits `GENERATED ALWAYS AS IDENTITY` (optional on insert).
 /// - `col_type`: explicit PostgreSQL column type override (e.g. `"varchar(255)"`, `"uuid"`, `"jsonb"`, `"timestamptz"`).
-/// - `default_sql`: explicit SQL `DEFAULT <expr>` literal or function (e.g. `"now()"`, `"'member'"`).
+/// - `default_sql`: explicit SQL `DEFAULT <expr>` literal or function (optional on insert).
 /// - `references`: foreign key target `"table.column"` or `"schema.table.column"`.
 /// - `on_delete`: foreign key `ON DELETE` action (`"CASCADE"`, `"RESTRICT"`, `"SET NULL"`, `"SET DEFAULT"`, `"NO ACTION"`).
 /// - `on_update`: foreign key `ON UPDATE` action.
@@ -66,25 +68,25 @@ pub fn spatter.pg.internal.derive_col_alias<T>(
     spatter.Column.from_parts<Pg, T>(schema, table, .Some(alias.clone()), col_name)
 }
 
-/// Internal helper referenced by `@derive(spatter.pg.Table)` to build `spatter.Table<Pg, T>`.
+/// Internal helper referenced by `@derive(spatter.pg.Table)` to build `spatter.Table<Pg, T, N, P>`.
 @inline
-pub fn spatter.pg.internal.derive_table<T>(
+pub fn spatter.pg.internal.derive_table<T, N, P>(
     schema: Option<str>,
     table: str,
     columns: [str],
-) -> spatter.Table<Pg, T> from {} {
-    spatter.Table.from_parts<Pg, T>(schema, table, .None, columns)
+) -> spatter.Table<Pg, T, N, P> from {} {
+    spatter.Table.from_parts<Pg, T, N, P>(schema, table, .None, columns)
 }
 
-/// Internal helper referenced by `@derive(spatter.pg.Table)` to build an aliased `spatter.Table<Pg, T>`.
+/// Internal helper referenced by `@derive(spatter.pg.Table)` to build an aliased `spatter.Table<Pg, T, N, P>`.
 @inline
-pub fn spatter.pg.internal.derive_table_alias<T>(
+pub fn spatter.pg.internal.derive_table_alias<T, N, P>(
     schema: Option<str>,
     table: str,
     alias: str,
     columns: [str],
-) -> spatter.Table<Pg, T> from {} {
-    spatter.Table.from_parts<Pg, T>(schema, table, .Some(alias.clone()), columns)
+) -> spatter.Table<Pg, T, N, P> from {} {
+    spatter.Table.from_parts<Pg, T, N, P>(schema, table, .Some(alias.clone()), columns)
 }
 
 /// Internal helper referenced by `@derive(spatter.pg.Table)` for `drop_table_sql`.
@@ -112,6 +114,8 @@ pub fn spatter.pg.internal.derive_drop_table_sql(
     outputs: [
         "default",
         "struct {T}.Cols",
+        "struct {T}.New",
+        "struct {T}.Patch",
         "fn {T}.cols",
         "fn {T}.as_alias",
         "fn {T}.table",
@@ -126,6 +130,8 @@ pub fn spatter.pg.internal.derive_drop_table_sql(
         "fn {T}.to_values",
         "impl spatter.TableMeta for {T}",
         "impl sql.Row for {T}",
+        "impl spatter.InsertRow for {T}.New",
+        "impl spatter.PatchRow for {T}.Patch",
     ],
     uses: [
         spatter.pg.Pg,
@@ -134,12 +140,23 @@ pub fn spatter.pg.internal.derive_drop_table_sql(
         spatter.Assignment,
         spatter.DropOptions,
         spatter.TableMeta,
+        spatter.Field,
+        spatter.NullableField,
+        spatter.InsertCell,
+        spatter.InsertRow,
+        spatter.PatchCell,
+        spatter.PatchRow,
         spatter.pg.internal.derive_col,
         spatter.pg.internal.derive_col_alias,
         spatter.pg.internal.derive_table,
         spatter.pg.internal.derive_table_alias,
         spatter.pg.internal.derive_drop_table_sql,
         spatter.internal.assign_val,
+        spatter.internal.insert_req,
+        spatter.internal.insert_opt,
+        spatter.internal.patch_field,
+        spatter.internal.patch_nullable,
+        spatter.internal.collect_patch_cells,
         sql.Row,
         sql.internal.decode_at,
         std.Option,
@@ -147,7 +164,6 @@ pub fn spatter.pg.internal.derive_drop_table_sql(
     ],
 )
 pub trait Table {
-    fn pg_table() -> spatter.Table<Pg, Self> from {}
     fn pg_create_table_sql() -> str from {}
     fn pg_drop_table_sql(opts: spatter.DropOptions) -> str from {}
 }

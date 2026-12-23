@@ -31,8 +31,8 @@ priv struct MockItem {
     pub stock: i64,
 }
 
-priv fn mock_items_table() -> spatter.Table<MockMysql, MockItem> from {} {
-    spatter.Table.from_parts<MockMysql, MockItem>(.None, "items", .None, ["id", "sku", "stock"])
+priv fn mock_items_table() -> spatter.Table<MockMysql, MockItem, spatter.NoModel, spatter.NoModel> from {} {
+    spatter.Table.from_parts<MockMysql, MockItem, spatter.NoModel, spatter.NoModel>(.None, "items", .None, ["id", "sku", "stock"])
 }
 
 test "identifier validation accepts valid names and rejects injection attempts" {
@@ -168,8 +168,8 @@ test "multi-dialect extensibility with MockMysql renders backticks, ? placeholde
     assert sel.params[1] == sql.int(0)
 
     let ins = spatter.insert(items)
-        .set(sku_col, "WIDGET-1")
-        .set(stock_col, 25)
+        .set_col(sku_col, "WIDGET-1")
+        .set_col(stock_col, 25)
         .on_duplicate_key_update([spatter.set(stock_col, 25)])
         .to_sql()?
 

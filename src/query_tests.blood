@@ -1,5 +1,5 @@
-/// End-to-end tests for SELECT, JOIN, CTE, subquery, INSERT, ON CONFLICT, UPDATE, DELETE,
-/// RETURNING, safety guards, and execution against Blood's `sql.Recorder`.
+/// End-to-end tests for SELECT, JOIN, CTE, subquery, Drizzle-style `.{ ... }` INSERT and
+/// UPDATE, ON CONFLICT, DELETE, RETURNING, safety guards, and execution against `sql.Recorder`.
 namespace spatter.query_tests
 
 @derive(spatter.pg.Table, Eq, Show)
@@ -10,6 +10,7 @@ pub struct Author {
     @spatter.pg.Table(unique: true)
     pub email: str,
     pub bio: Option<str>,
+    @spatter.pg.Table(default_sql: "0")
     pub views: i64,
 }
 
@@ -21,7 +22,17 @@ pub struct Article {
     @spatter.pg.Table(references: "authors.id", on_delete: "CASCADE")
     pub author_id: i64,
     pub title: str,
+    @spatter.pg.Table(default_sql: "false")
     pub published: bool,
+}
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "ticks")
+pub struct Tick {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(default_sql: "'ok'")
+    pub label: str,
 }
 
 @derive(sql.Row, Eq, Show)
@@ -83,14 +94,22 @@ test "SELECT with CTE and EXISTS / IN subqueries preserves sequential Postgres p
     assert q.params[2] == sql.int(1)
 }
 
-test "INSERT single-row, multi-row, ON CONFLICT DO NOTHING / DO UPDATE, and RETURNING" {
+test "INSERT with .{ ... } struct literals, multi-row union, ON CONFLICT, and RETURNING" {
     let a = Author.cols()
 
-    // Fluent single-row insert with ON CONFLICT DO UPDATE + RETURNING
-    let ins = spatter.insert(Author.table())
-        .set(a.email, "ada@example.com")
-        .set_null(a.bio)
-        .set(a.views, 0)
+    // Minimal single-row insert — serial `id`, nullable `bio`, and defaulted `views` all omitted!
+    let minimal = spatter.insert(Author.table())
+        .values(.{ email: "ada@example.com" })
+        .returning_all()
+        .to_sql()?
+
+    assert minimal.sql == "INSERT INTO \"authors\" (\"email\") VALUES ($1) RETURNING \"id\", \"email\", \"bio\", \"views\""
+    assert minimal.params.len() == 1
+    assert minimal.params[0] == sql.text("ada@example.com")
+
+    // Single-row insert with optional fields + ON CONFLICT DO UPDATE WHERE + RETURNING
+    let upsert = spatter.insert(Author.table())
+        .values(.{ email: "ada@example.com", bio: .Some("pioneer"), views: .Some(5) })
         .on_conflict_do_update_where(
             ["email"],
             [spatter.set_excluded(a.bio), spatter.set(a.views, 1)],
@@ -99,83 +118,109 @@ test "INSERT single-row, multi-row, ON CONFLICT DO NOTHING / DO UPDATE, and RETU
         .returning_all()
         .to_sql()?
 
-    assert ins.sql == "INSERT INTO \"authors\" (\"email\", \"bio\", \"views\") VALUES ($1, NULL, $2) ON CONFLICT (\"email\") DO UPDATE SET \"bio\" = EXCLUDED.\"bio\", \"views\" = $3 WHERE \"authors\".\"views\" < $4 RETURNING \"id\", \"email\", \"bio\", \"views\""
-    assert ins.params.len() == 4
-    assert ins.params[0] == sql.text("ada@example.com")
-    assert ins.params[1] == sql.int(0)
-    assert ins.params[2] == sql.int(1)
-    assert ins.params[3] == sql.int(10)
+    assert upsert.sql == "INSERT INTO \"authors\" (\"email\", \"bio\", \"views\") VALUES ($1, $2, $3) ON CONFLICT (\"email\") DO UPDATE SET \"bio\" = EXCLUDED.\"bio\", \"views\" = $4 WHERE \"authors\".\"views\" < $5 RETURNING \"id\", \"email\", \"bio\", \"views\""
+    assert upsert.params.len() == 5
+    assert upsert.params[0] == sql.text("ada@example.com")
+    assert upsert.params[1] == sql.text("pioneer")
+    assert upsert.params[2] == sql.int(5)
+    assert upsert.params[3] == sql.int(1)
+    assert upsert.params[4] == sql.int(10)
 
-    // Multi-row batch insert using derived Author.to_values + ON CONFLICT DO NOTHING
-    let row1 = Author { id: 1, email: "a@x.dev", bio: .Some("first"), views: 5 }
-    let row2 = Author { id: 2, email: "b@x.dev", bio: .None, views: 0 }
+    // Multi-row `.{ ... }` batch insert with heterogeneous optional fields:
+    // automatically takes column union and fills omitted cells with NULL (nullable) / DEFAULT (defaulted)!
     let batch = spatter.insert(Author.table())
-        .values_many([Author.to_values(row1), Author.to_values(row2)])
+        .values_many([
+            .{ email: "a@x.dev" },
+            .{ email: "b@x.dev", bio: .Some("compiler"), views: .Some(10) },
+        ])
         .on_conflict_target_do_nothing(["email"])
         .to_sql()?
 
-    assert batch.sql == "INSERT INTO \"authors\" (\"id\", \"email\", \"bio\", \"views\") VALUES ($1, $2, $3, $4), ($5, $6, $7, $8) ON CONFLICT (\"email\") DO NOTHING"
-    assert batch.params.len() == 8
-    assert batch.params[2] == sql.text("first")
-    assert batch.params[6] == sql.null()
+    assert batch.sql == "INSERT INTO \"authors\" (\"email\", \"bio\", \"views\") VALUES ($1, NULL, DEFAULT), ($2, $3, $4) ON CONFLICT (\"email\") DO NOTHING"
+    assert batch.params.len() == 4
+    assert batch.params[0] == sql.text("a@x.dev")
+    assert batch.params[1] == sql.text("b@x.dev")
+    assert batch.params[2] == sql.text("compiler")
+    assert batch.params[3] == sql.int(10)
 
-    // Duplicate column rejected
+    // Full-row raw escape hatch using derived Author.to_values
+    let full_row = Author { id: 1, email: "c@x.dev", bio: .None, views: 3 }
+    let raw_ins = spatter.insert(Author.table())
+        .values_raw(Author.to_values(full_row).view_of())
+        .to_sql()?
+    assert raw_ins.sql == "INSERT INTO \"authors\" (\"id\", \"email\", \"bio\", \"views\") VALUES ($1, $2, $3, $4)"
+    assert raw_ins.params.len() == 4
+
+    // All-defaulted table inserting `.{}` emits `DEFAULT VALUES`
+    let tick_ins = spatter.insert(Tick.table())
+        .values(.{})
+        .returning_all()
+        .to_sql()?
+    assert tick_ins.sql == "INSERT INTO \"ticks\" DEFAULT VALUES RETURNING \"id\", \"label\""
+    assert tick_ins.params.len() == 0
+
+    // Duplicate column rejected in programmatic set_col mode
     let dup = try spatter.insert(Author.table())
-        .set(a.email, "x@y.com")
-        .set(a.email, "z@y.com")
+        .set_col(a.email, "x@y.com")
+        .set_col(a.email, "z@y.com")
         .to_sql()
     assert dup is .Err(sql.Error.Usage)
-
-    // Mismatched column order across rows rejected
-    let bad_batch = try spatter.insert(Author.table())
-        .values([spatter.set(a.email, "a@x.dev"), spatter.set(a.views, 1)])
-        .values([spatter.set(a.views, 2), spatter.set(a.email, "b@x.dev")])
-        .to_sql()
-    assert bad_batch is .Err(sql.Error.Usage)
 }
 
-test "UPDATE expression sets, FROM clause, safety guards, and RETURNING" {
+test "UPDATE with .{ ... } patch literals, expressions, FROM, safety guards, and RETURNING" {
     let a = Author.cols()
     let p = Article.cols()
 
     // Missing WHERE fails without allow_unbounded
     let unbounded_err = try spatter.update(Author.table())
-        .set(a.views, 0)
+        .set(.{ views: .Set(0) })
         .to_sql()
     assert unbounded_err is .Err(sql.Error.Usage)
 
     // Explicit allow_unbounded succeeds
     let unbounded_ok = spatter.update(Author.table())
-        .set(a.views, 0)
+        .set(.{ views: .Set(0) })
         .allow_unbounded()
         .to_sql()?
     assert unbounded_ok.sql == "UPDATE \"authors\" SET \"views\" = $1"
 
-    // Empty SET fails
-    let empty_set = try spatter.update(Author.table())
+    // Empty patch (all fields `.Unchanged`) fails cleanly
+    let empty_patch = try spatter.update(Author.table())
+        .set(.{})
         .filter(a.id.eq(1))
         .to_sql()
-    assert empty_set is .Err(sql.Error.Usage)
+    assert empty_patch is .Err(sql.Error.Usage)
 
-    // Duplicate SET fails
+    // Duplicate SET across .set(.{ ... }) and .set_col fails cleanly
     let dup_set = try spatter.update(Author.table())
-        .set(a.views, 1)
-        .set(a.views, 2)
+        .set(.{ views: .Set(1) })
+        .set_col(a.views, 2)
         .filter(a.id.eq(1))
         .to_sql()
     assert dup_set is .Err(sql.Error.Usage)
 
-    // Rich Postgres UPDATE ... SET expr, NULL ... FROM ... WHERE ... RETURNING
+    // Struct-literal patch setting value, clearing nullable column to NULL, and resetting to DEFAULT
+    let patched = spatter.update(Author.table())
+        .set(.{ email: .Set("new@example.com"), bio: .Clear, views: .Default })
+        .filter(a.id.eq(7))
+        .returning_all()
+        .to_sql()?
+    assert patched.sql == "UPDATE \"authors\" SET \"email\" = $1, \"bio\" = NULL, \"views\" = DEFAULT WHERE \"authors\".\"id\" = $2 RETURNING \"id\", \"email\", \"bio\", \"views\""
+    assert patched.params.len() == 2
+    assert patched.params[0] == sql.text("new@example.com")
+    assert patched.params[1] == sql.int(7)
+
+    // Combine `.set(.{ ... })` with `.set_expr(...)` and PostgreSQL `FROM` + `RETURNING`
     let upd = spatter.update(Author.table())
+        .set(.{ bio: .Clear })
         .set_expr(a.views, spatter.add_i64(a.views, 1))
-        .set_null(a.bio)
         .from(Article.table())
         .filter(spatter.eq_col(p.author_id, a.id))
         .filter(p.published.eq(true))
         .returning_cols([a.id.select(), a.views.select()])
         .to_sql()?
 
-    assert upd.sql == "UPDATE \"authors\" SET \"views\" = (\"authors\".\"views\" + $1), \"bio\" = NULL FROM \"articles\" WHERE (\"articles\".\"author_id\" = \"authors\".\"id\") AND (\"articles\".\"published\" = $2) RETURNING \"authors\".\"id\", \"authors\".\"views\""
+    assert upd.sql == "UPDATE \"authors\" SET \"bio\" = NULL, \"views\" = (\"authors\".\"views\" + $1) FROM \"articles\" WHERE (\"articles\".\"author_id\" = \"authors\".\"id\") AND (\"articles\".\"published\" = $2) RETURNING \"authors\".\"id\", \"authors\".\"views\""
     assert upd.params.len() == 2
     assert upd.params[0] == sql.int(1)
     assert upd.params[1] == sql.bool(true)
@@ -246,7 +291,7 @@ test "end-to-end execution against sql.Recorder(.Postgres) decodes derived rows 
             .scalar()?
         assert total == 2
 
-        // Queue a RETURNING response for INSERT.returning_one()
+        // Queue a RETURNING response for `.values(.{ ... }).returning_one()`
         sql.RecorderCtrl.push_rows(sql.Rows {
             columns: ["id", "email", "bio", "views"],
             items: [
@@ -254,22 +299,19 @@ test "end-to-end execution against sql.Recorder(.Postgres) decodes derived rows 
             ],
         })
         let created = spatter.insert(Author.table())
-            .set(a.email, "linus@example.com")
-            .set_null(a.bio)
-            .set(a.views, 0)
+            .values(.{ email: "linus@example.com" })
             .returning_one()?
         assert created.id == 3
         assert created.email == "linus@example.com"
 
-        // Queue an exec count for UPDATE.exec()
+        // Queue an exec count for `.set(.{ ... }).exec()`
         sql.RecorderCtrl.push_exec(1)
         let changed = spatter.update(Author.table())
-            .set(a.views, 10)
+            .set(.{ views: .Set(10), bio: .Set("kernel") })
             .filter(a.id.eq(3))
             .exec()?
         assert changed == 1
 
-        // Verify recorded calls include exact Postgres SQL
         let calls = sql.RecorderCtrl.calls()
         assert calls.len() >= 5
     }
@@ -282,7 +324,6 @@ test "running a Postgres Spatter query against a non-Postgres Db fails with Erro
             .filter(a.id.eq(1))
             .all()
         assert res is .Err(sql.Error.Usage)
-        // Must fail before issuing any query to the mismatched backend!
         let calls = sql.RecorderCtrl.calls()
         assert calls.len() == 1
         assert calls[0] is .Dialect

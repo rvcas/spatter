@@ -1,9 +1,11 @@
-/// Fluent, dialect-parameterized `INSERT` query builder (`Insert<D, T>`).
+/// Fluent, dialect-parameterized `INSERT` query builder (`Insert<D, T, N>`).
 ///
-/// Supports single-row `.set(col, val)` / `.values([...])`, multi-row `.values_many([...])`,
-/// `DEFAULT VALUES`, PostgreSQL/SQLite `ON CONFLICT ... DO NOTHING / DO UPDATE` (gated on
-/// `D: SupportsOnConflict`), future MySQL `ON DUPLICATE KEY UPDATE` (gated on
-/// `D: SupportsOnDuplicateKey`), and `RETURNING` (gated on `D: SupportsReturning`).
+/// Supports Drizzle-style inferred struct literals via `.values(.{ email: "ada@acme.com" })`
+/// and `.values_many([.{ ... }, .{ ... }])` (automatically omitting defaulted/nullable fields
+/// and taking the column union across multi-row batches), plus `.set_col(...)` / `.values_raw(...)`
+/// escape hatches for programmatic tables, `DEFAULT VALUES`, `ON CONFLICT ... DO NOTHING / DO UPDATE`
+/// (`D: SupportsOnConflict`), `ON DUPLICATE KEY UPDATE` (`D: SupportsOnDuplicateKey`), and
+/// `RETURNING` (`D: SupportsReturning`).
 namespace spatter
 
 /// Conflict resolution clause for `INSERT`.
@@ -49,12 +51,13 @@ priv fn write_returning<D>(ret: ReturningClause<D>, mut f: SqlFragment) from {} 
     }
 }
 
-/// Fluent, compile-time typed `INSERT` builder targeting table `T` on dialect `D`.
+/// Fluent, compile-time typed `INSERT` builder targeting table `T` (insert model `N`) on dialect `D`.
 @derive(Eq, Show)
-pub struct Insert<D, T> {
+pub struct Insert<D, T, N> {
     priv table: TableRef<D>,
     priv table_cols: Vec<str>,
-    priv rows: Vec<Vec<Assignment<D>>>,
+    priv model_rows: Vec<Vec<InsertCell>>,
+    priv raw_rows: Vec<Vec<Assignment<D>>>,
     priv current_row: Vec<Assignment<D>>,
     priv default_values: bool,
     priv conflict: ConflictClause<D>,
@@ -62,12 +65,13 @@ pub struct Insert<D, T> {
     priv err: Option<sql.Error>,
 }
 
-/// Start an `INSERT INTO` targeting `table` (e.g. `spatter.insert(User.table())`).
-pub fn insert<D, T>(table: Table<D, T>) -> Insert<D, T> from {} {
+/// Start an `INSERT INTO` targeting `table` (e.g. `spatter.insert(User.table()).values(.{ email: "ada@acme.com" })`).
+pub fn insert<D, T, N, P>(table: Table<D, T, N, P>) -> Insert<D, T, N> from {} {
     Insert {
         table: table.to_ref(),
         table_cols: table.columns.clone(),
-        rows: [],
+        model_rows: [],
+        raw_rows: [],
         current_row: [],
         default_values: false,
         conflict: .None,
@@ -76,8 +80,47 @@ pub fn insert<D, T>(table: Table<D, T>) -> Insert<D, T> from {} {
     }
 }
 
-/// Add a type-checked column value to the current `INSERT` row.
-pub fn Insert.set<D, T, V: sql.ToVal>(move ins: Insert<D, T>, col: Column<D, V>, val: V) -> Insert<D, T> from {} {
+/// Insert one typed struct literal matching the table's insert model `N` (e.g. `.values(.{ email: "ada@acme.com" })`).
+///
+/// Omitted optional/serial/defaulted fields are excluded from the `INSERT` column list so the
+/// database applies its `SERIAL` / `IDENTITY` / `DEFAULT` / `NULL`. If every field in `row` is
+/// omitted, emits `DEFAULT VALUES`.
+pub fn Insert.values<D, T, N: InsertRow>(move ins: Insert<D, T, N>, row: N) -> Insert<D, T, N> from {} {
+    let out = move ins
+    let cells = InsertRow.to_insert_cells(row)
+    for i in 0..cells.len() {
+        if cells[i].err is .Some(e) && out.err is .None {
+            out.err = .Some(e)
+        }
+    }
+    out.model_rows.push(move cells)
+    out
+}
+
+/// Insert a batch of typed struct literals (e.g. `.values_many([.{ email: "a@x.dev" }, .{ email: "b@x.dev", bio: .Some("hi") }])`).
+///
+/// Automatically computes the union of columns specified by any row in the batch and fills omitted
+/// cells in other rows with `DEFAULT` (for defaulted/serial columns) or `NULL` (for nullable columns).
+pub fn Insert.values_many<D, T, N: InsertRow>(move ins: Insert<D, T, N>, batch: [N]) -> Insert<D, T, N> from {} {
+    let out = move ins
+    if batch.len() == 0 {
+        if out.err is .None { out.err = .Some(sql.Error.Usage) }
+        return out
+    }
+    for r in 0..batch.len() {
+        let cells = InsertRow.to_insert_cells(batch[r])
+        for i in 0..cells.len() {
+            if cells[i].err is .Some(e) && out.err is .None {
+                out.err = .Some(e)
+            }
+        }
+        out.model_rows.push(move cells)
+    }
+    out
+}
+
+/// Add a type-checked column value to the current programmatic `INSERT` row.
+pub fn Insert.set_col<D, T, N, V: sql.ToVal>(move ins: Insert<D, T, N>, col: Column<D, V>, val: V) -> Insert<D, T, N> from {} {
     let out = move ins
     let a = spatter.set(col, val)
     if assignment_err(a) is .Some(e) && out.err is .None {
@@ -87,8 +130,8 @@ pub fn Insert.set<D, T, V: sql.ToVal>(move ins: Insert<D, T>, col: Column<D, V>,
     out
 }
 
-/// Add an explicit `NULL` for a nullable `Column<D, Option<V>>` in the current `INSERT` row.
-pub fn Insert.set_null<D, T, V>(move ins: Insert<D, T>, col: Column<D, Option<V>>) -> Insert<D, T> from {} {
+/// Add an explicit `NULL` for a nullable `Column<D, Option<V>>` in the current programmatic `INSERT` row.
+pub fn Insert.set_null<D, T, N, V>(move ins: Insert<D, T, N>, col: Column<D, Option<V>>) -> Insert<D, T, N> from {} {
     let out = move ins
     let a = spatter.set_null(col)
     if assignment_err(a) is .Some(e) && out.err is .None {
@@ -98,8 +141,8 @@ pub fn Insert.set_null<D, T, V>(move ins: Insert<D, T>, col: Column<D, Option<V>
     out
 }
 
-/// Add an explicit `DEFAULT` for `col` in the current `INSERT` row.
-pub fn Insert.set_default<D, T, V>(move ins: Insert<D, T>, col: Column<D, V>) -> Insert<D, T> from {} {
+/// Add an explicit `DEFAULT` for `col` in the current programmatic `INSERT` row.
+pub fn Insert.set_default<D, T, N, V>(move ins: Insert<D, T, N>, col: Column<D, V>) -> Insert<D, T, N> from {} {
     let out = move ins
     let a = spatter.set_default(col)
     if assignment_err(a) is .Some(e) && out.err is .None {
@@ -109,18 +152,8 @@ pub fn Insert.set_default<D, T, V>(move ins: Insert<D, T>, col: Column<D, V>) ->
     out
 }
 
-/// Add an `Assignment<D>` to the current `INSERT` row (useful with `spatter.set(...)`).
-pub fn Insert.value<D, T>(move ins: Insert<D, T>, a: Assignment<D>) -> Insert<D, T> from {} {
-    let out = move ins
-    if assignment_err(a) is .Some(e) && out.err is .None {
-        out.err = .Some(e)
-    }
-    out.current_row.push(a.clone())
-    out
-}
-
-/// Append a full row of `Assignment<D>` items (for single- or multi-row inserts).
-pub fn Insert.values<D, T>(move ins: Insert<D, T>, row: [Assignment<D>]) -> Insert<D, T> from {} {
+/// Append a full row of explicit `Assignment<D>` items (useful for programmatic tables or `T.to_values(row)`).
+pub fn Insert.values_raw<D, T, N>(move ins: Insert<D, T, N>, row: [Assignment<D>]) -> Insert<D, T, N> from {} {
     let out = move ins
     if row.len() == 0 {
         if out.err is .None { out.err = .Some(sql.Error.Usage) }
@@ -133,12 +166,12 @@ pub fn Insert.values<D, T>(move ins: Insert<D, T>, row: [Assignment<D>]) -> Inse
         }
         cloned.push(row[i].clone())
     }
-    out.rows.push(move cloned)
+    out.raw_rows.push(move cloned)
     out
 }
 
-/// Append multiple rows of `Assignment<D>` items (every row must match the first row's columns).
-pub fn Insert.values_many<D, T>(move ins: Insert<D, T>, batch: [Vec<Assignment<D>>]) -> Insert<D, T> from {} {
+/// Append multiple rows of explicit `Assignment<D>` items (every row must match the first row's columns).
+pub fn Insert.values_many_raw<D, T, N>(move ins: Insert<D, T, N>, batch: [Vec<Assignment<D>>]) -> Insert<D, T, N> from {} {
     let out = move ins
     if batch.len() == 0 {
         if out.err is .None { out.err = .Some(sql.Error.Usage) }
@@ -157,30 +190,30 @@ pub fn Insert.values_many<D, T>(move ins: Insert<D, T>, batch: [Vec<Assignment<D
             }
             cloned.push(row[i].clone())
         }
-        out.rows.push(move cloned)
+        out.raw_rows.push(move cloned)
     }
     out
 }
 
 /// Emit `INSERT INTO "table" DEFAULT VALUES`.
-pub fn Insert.default_values<D, T>(move ins: Insert<D, T>) -> Insert<D, T> from {} {
+pub fn Insert.default_values<D, T, N>(move ins: Insert<D, T, N>) -> Insert<D, T, N> from {} {
     let out = move ins
     out.default_values = true
     out
 }
 
 /// Append `ON CONFLICT DO NOTHING` (compile-time gated to `D: SupportsOnConflict`).
-pub fn Insert.on_conflict_do_nothing<D: SupportsOnConflict, T>(move ins: Insert<D, T>) -> Insert<D, T> from {} {
+pub fn Insert.on_conflict_do_nothing<D: SupportsOnConflict, T, N>(move ins: Insert<D, T, N>) -> Insert<D, T, N> from {} {
     let out = move ins
     out.conflict = .DoNothing { target: [] }
     out
 }
 
 /// Append `ON CONFLICT ("c1", ...) DO NOTHING` (compile-time gated to `D: SupportsOnConflict`).
-pub fn Insert.on_conflict_target_do_nothing<D: SupportsOnConflict, T>(
-    move ins: Insert<D, T>,
+pub fn Insert.on_conflict_target_do_nothing<D: SupportsOnConflict, T, N>(
+    move ins: Insert<D, T, N>,
     target_cols: [str],
-) -> Insert<D, T> from {} {
+) -> Insert<D, T, N> from {} {
     let out = move ins
     if target_cols.len() == 0 {
         if out.err is .None { out.err = .Some(sql.Error.Usage) }
@@ -198,11 +231,11 @@ pub fn Insert.on_conflict_target_do_nothing<D: SupportsOnConflict, T>(
 }
 
 /// Append `ON CONFLICT ("c1", ...) DO UPDATE SET ...` (compile-time gated to `D: SupportsOnConflict`).
-pub fn Insert.on_conflict_do_update<D: SupportsOnConflict, T>(
-    move ins: Insert<D, T>,
+pub fn Insert.on_conflict_do_update<D: SupportsOnConflict, T, N>(
+    move ins: Insert<D, T, N>,
     target_cols: [str],
     sets: [Assignment<D>],
-) -> Insert<D, T> from {} {
+) -> Insert<D, T, N> from {} {
     let out = move ins
     if target_cols.len() == 0 || sets.len() == 0 {
         if out.err is .None { out.err = .Some(sql.Error.Usage) }
@@ -232,12 +265,12 @@ pub fn Insert.on_conflict_do_update<D: SupportsOnConflict, T>(
 }
 
 /// Append `ON CONFLICT ("c1", ...) DO UPDATE SET ... WHERE <cond>` (requires `D: SupportsOnConflict`).
-pub fn Insert.on_conflict_do_update_where<D: SupportsOnConflict, T>(
-    move ins: Insert<D, T>,
+pub fn Insert.on_conflict_do_update_where<D: SupportsOnConflict, T, N>(
+    move ins: Insert<D, T, N>,
     target_cols: [str],
     sets: [Assignment<D>],
     cond: Expr<D, bool>,
-) -> Insert<D, T> from {} {
+) -> Insert<D, T, N> from {} {
     let out = ins.on_conflict_do_update(target_cols, sets)
     match move out.conflict {
         .DoUpdate { target, target_where, sets: s, update_where: _ } => {
@@ -254,10 +287,10 @@ pub fn Insert.on_conflict_do_update_where<D: SupportsOnConflict, T>(
 }
 
 /// Append MySQL-style `ON DUPLICATE KEY UPDATE ...` (compile-time gated to `D: SupportsOnDuplicateKey`).
-pub fn Insert.on_duplicate_key_update<D: SupportsOnDuplicateKey, T>(
-    move ins: Insert<D, T>,
+pub fn Insert.on_duplicate_key_update<D: SupportsOnDuplicateKey, T, N>(
+    move ins: Insert<D, T, N>,
     sets: [Assignment<D>],
-) -> Insert<D, T> from {} {
+) -> Insert<D, T, N> from {} {
     let out = move ins
     if sets.len() == 0 {
         if out.err is .None { out.err = .Some(sql.Error.Usage) }
@@ -276,7 +309,7 @@ pub fn Insert.on_duplicate_key_update<D: SupportsOnDuplicateKey, T>(
 
 /// Append `RETURNING` for all columns of `T` (or `RETURNING *` if `table_cols` is empty).
 /// Compile-time gated to `D: SupportsReturning` (PostgreSQL, SQLite; rejected on MySQL).
-pub fn Insert.returning_all<D: SupportsReturning, T>(move ins: Insert<D, T>) -> Insert<D, T> from {} {
+pub fn Insert.returning_all<D: SupportsReturning, T, N>(move ins: Insert<D, T, N>) -> Insert<D, T, N> from {} {
     let out = move ins
     if out.table_cols.is_empty() {
         out.returning = .All
@@ -291,7 +324,7 @@ pub fn Insert.returning_all<D: SupportsReturning, T>(move ins: Insert<D, T>) -> 
 }
 
 /// Append `RETURNING <cols...>` (compile-time gated to `D: SupportsReturning`).
-pub fn Insert.returning_cols<D: SupportsReturning, T>(move ins: Insert<D, T>, cols: [SelectItem<D>]) -> Insert<D, T> from {} {
+pub fn Insert.returning_cols<D: SupportsReturning, T, N>(move ins: Insert<D, T, N>, cols: [SelectItem<D>]) -> Insert<D, T, N> from {} {
     let out = move ins
     if cols.len() == 0 {
         if out.err is .None { out.err = .Some(sql.Error.Usage) }
@@ -315,28 +348,95 @@ priv fn write_assign_value(val: AssignValue, mut f: SqlFragment) from {} {
     }
 }
 
+priv fn insert_uses_default_values<D, T, N>(ins: Insert<D, T, N>) -> bool from {} {
+    if ins.default_values { return true }
+    if ins.model_rows.len() == 1 && ins.raw_rows.is_empty() && ins.current_row.is_empty() {
+        let cells = ins.model_rows[0]
+        for i in 0..cells.len() {
+            if !cells[i].omitted { return false }
+        }
+        return true
+    }
+    false
+}
+
 /// Assemble `ins` into a dialect-neutral `SqlFragment`.
-pub fn Insert.to_fragment<D, T>(ins: Insert<D, T>) -> SqlFragment from {} {
+pub fn Insert.to_fragment<D, T, N>(ins: Insert<D, T, N>) -> SqlFragment from {} {
     if ins.err is .Some(e) {
         return SqlFragment.error(e)
     }
     let f = SqlFragment.lit("INSERT INTO ")
     ins.table.write_to(mut f)
 
-    let all_rows: Vec<Vec<Assignment<D>>> = []
-    for i in 0..ins.rows.len() {
-        all_rows.push(ins.rows[i].clone())
-    }
-    if !ins.current_row.is_empty() {
-        all_rows.push(ins.current_row.clone())
+    let has_model = !ins.model_rows.is_empty()
+    let has_raw = !ins.raw_rows.is_empty() || !ins.current_row.is_empty()
+    if has_model && has_raw {
+        return SqlFragment.error(sql.Error.Usage)
     }
 
     if ins.default_values {
-        if !all_rows.is_empty() {
+        if has_model || has_raw {
             return SqlFragment.error(sql.Error.Usage)
         }
         f.push_lit(" DEFAULT VALUES")
+    } else if has_model {
+        let first = ins.model_rows[0]
+        let total_cols = first.len()
+        if total_cols == 0 {
+            return SqlFragment.error(sql.Error.Usage)
+        }
+        // Compute the union of column indices that are non-omitted in at least one row.
+        let active_cols: Vec<u64> = []
+        for c in 0..total_cols {
+            let used = false
+            for r in 0..ins.model_rows.len() {
+                if ins.model_rows[r].len() != total_cols {
+                    return SqlFragment.error(sql.Error.Usage)
+                }
+                if !ins.model_rows[r][c].omitted {
+                    used = true
+                }
+            }
+            if used {
+                active_cols.push(c)
+            }
+        }
+        if active_cols.is_empty() {
+            if ins.model_rows.len() == 1 {
+                f.push_lit(" DEFAULT VALUES")
+            } else {
+                return SqlFragment.error(sql.Error.Usage)
+            }
+        } else {
+            f.push_lit(" (")
+            for idx in 0..active_cols.len() {
+                if idx > 0 { f.push_lit(", ") }
+                f.push_ident(first[active_cols[idx]].col)
+            }
+            f.push_lit(") VALUES ")
+            for r in 0..ins.model_rows.len() {
+                if r > 0 { f.push_lit(", ") }
+                f.push_lit("(")
+                let row = ins.model_rows[r]
+                for idx in 0..active_cols.len() {
+                    if idx > 0 { f.push_lit(", ") }
+                    let cell = row[active_cols[idx]]
+                    if cell.err is .Some(e) {
+                        return SqlFragment.error(e)
+                    }
+                    write_assign_value(cell.value, mut f)
+                }
+                f.push_lit(")")
+            }
+        }
     } else {
+        let all_rows: Vec<Vec<Assignment<D>>> = []
+        for i in 0..ins.raw_rows.len() {
+            all_rows.push(ins.raw_rows[i].clone())
+        }
+        if !ins.current_row.is_empty() {
+            all_rows.push(ins.current_row.clone())
+        }
         if all_rows.is_empty() {
             return SqlFragment.error(sql.Error.Usage)
         }
@@ -452,8 +552,8 @@ pub fn Insert.to_fragment<D, T>(ins: Insert<D, T>) -> SqlFragment from {} {
 }
 
 /// Render `ins` to dialect-native SQL and bound parameters.
-pub fn Insert.to_sql<D: Dialect, T>(ins: Insert<D, T>) -> BuiltQuery from {} fails { sql.Error } {
-    if ins.default_values && !D.supports_default_values() {
+pub fn Insert.to_sql<D: Dialect, T, N>(ins: Insert<D, T, N>) -> BuiltQuery from {} fails { sql.Error } {
+    if insert_uses_default_values(ins) && !D.supports_default_values() {
         fail sql.Error.Usage
     }
     let frag = ins.to_fragment()
@@ -463,20 +563,20 @@ pub fn Insert.to_sql<D: Dialect, T>(ins: Insert<D, T>) -> BuiltQuery from {} fai
 }
 
 /// Convert `ins` into a Blood `sql.Query`.
-pub fn Insert.to_query<D, T>(ins: Insert<D, T>) -> sql.Query from {} {
+pub fn Insert.to_query<D, T, N>(ins: Insert<D, T, N>) -> sql.Query from {} {
     ins.to_fragment().to_query()
 }
 
 /// Execute `ins` and return the number of affected rows.
-pub fn Insert.exec<D: Dialect, T>(ins: Insert<D, T>) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn Insert.exec<D: Dialect, T, N>(ins: Insert<D, T, N>) -> i64 needs { sql.Db } fails { sql.Error } {
     check_db_dialect<D>()?
     let built = ins.to_sql()?
     sql.exec(built.sql, built.params.view_of())?
 }
 
 /// Execute `ins` with `RETURNING` and decode the single returned row into `T`.
-pub fn Insert.returning_one<D: Dialect + SupportsReturning, T: sql.Row>(
-    ins: Insert<D, T>,
+pub fn Insert.returning_one<D: Dialect + SupportsReturning, T: sql.Row, N>(
+    ins: Insert<D, T, N>,
 ) -> T needs { sql.Db } fails { sql.Error } {
     check_db_dialect<D>()?
     let q = if ins.returning is .None { ins.clone().returning_all() } else { ins.clone() }
@@ -485,8 +585,8 @@ pub fn Insert.returning_one<D: Dialect + SupportsReturning, T: sql.Row>(
 }
 
 /// Execute `ins` with `RETURNING` and decode at most one returned row into `Option<T>`.
-pub fn Insert.returning_opt<D: Dialect + SupportsReturning, T: sql.Row>(
-    ins: Insert<D, T>,
+pub fn Insert.returning_opt<D: Dialect + SupportsReturning, T: sql.Row, N>(
+    ins: Insert<D, T, N>,
 ) -> Option<T> needs { sql.Db } fails { sql.Error } {
     check_db_dialect<D>()?
     let q = if ins.returning is .None { ins.clone().returning_all() } else { ins.clone() }
@@ -495,21 +595,11 @@ pub fn Insert.returning_opt<D: Dialect + SupportsReturning, T: sql.Row>(
 }
 
 /// Execute `ins` with `RETURNING` and decode every returned row into `Vec<T>`.
-pub fn Insert.returning_rows<D: Dialect + SupportsReturning, T: sql.Row>(
-    ins: Insert<D, T>,
+pub fn Insert.returning_rows<D: Dialect + SupportsReturning, T: sql.Row, N>(
+    ins: Insert<D, T, N>,
 ) -> Vec<T> needs { sql.Db } fails { sql.Error } {
     check_db_dialect<D>()?
     let q = if ins.returning is .None { ins.clone().returning_all() } else { ins.clone() }
     let built = q.to_sql()?
     sql.returning_all<T>(built.sql, built.params.view_of())?
-}
-
-/// Execute `ins` with custom `RETURNING` columns decoded into a projection type `R`.
-pub fn Insert.returning_rows_as<D: Dialect + SupportsReturning, T, R: sql.Row>(
-    ins: Insert<D, T>,
-) -> Vec<R> needs { sql.Db } fails { sql.Error } {
-    check_db_dialect<D>()?
-    let q = if ins.returning is .None { ins.clone().returning_all() } else { ins.clone() }
-    let built = q.to_sql()?
-    sql.returning_all<R>(built.sql, built.params.view_of())?
 }
