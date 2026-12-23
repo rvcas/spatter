@@ -1,4 +1,4 @@
-# Spatter
+<h1><img src="docs/public/favicon.svg" alt="" width="32" height="32" align="absmiddle" /> Spatter</h1>
 
 Typed SQL query builder for [Blood](https://blood-lang.org), built over Blood's `sql` service.
 
