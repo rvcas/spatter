@@ -364,6 +364,16 @@ pub fn not_in_subquery<D, T>(col: Column<D, T>, sub: Select<D, T>) -> Expr<D, bo
     expr_from_frag<D, bool>(move f)
 }
 
+/// Fluent `"t"."col" IN (SELECT ...)` predicate on `Column<D, T>`.
+pub fn Column.in_subquery<D, T>(col: Column<D, T>, sub: Select<D, T>) -> Expr<D, bool> from {} {
+    spatter.in_subquery(col, sub)
+}
+
+/// Fluent `"t"."col" NOT IN (SELECT ...)` predicate on `Column<D, T>`.
+pub fn Column.not_in_subquery<D, T>(col: Column<D, T>, sub: Select<D, T>) -> Expr<D, bool> from {} {
+    spatter.not_in_subquery(col, sub)
+}
+
 // ---------------------------------------------------------------------------
 // Fragment assembly, SQL rendering, and execution
 // ---------------------------------------------------------------------------
@@ -524,10 +534,57 @@ pub fn Select.one<D: Dialect, T: sql.Row>(s: Select<D, T>) -> T needs { sql.Db }
 }
 
 /// Execute `s` against the active `sql.Db` and decode at most one row into `Option<T>`.
+/// Fails with `sql.Error.Decode` if more than one row matches.
 pub fn Select.opt<D: Dialect, T: sql.Row>(s: Select<D, T>) -> Option<T> needs { sql.Db } fails { sql.Error } {
     check_db_dialect<D>()?
     let built = s.to_sql()?
     sql.query_opt<T>(built.sql, built.params.view_of())?
+}
+
+/// Execute `s` with `LIMIT 1` applied and return the first matching row (`.None` when empty).
+/// Preserves an explicit `LIMIT 0` if already set on `s`.
+pub fn Select.first<D: Dialect, T: sql.Row>(s: Select<D, T>) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let limited = s.clone()
+    match limited.limit_val {
+        .Some(0) => {},
+        _ => { limited.limit_val = .Some(1) },
+    }
+    let built = limited.to_sql()?
+    sql.query_opt<T>(built.sql, built.params.view_of())?
+}
+
+/// Execute `s` and decode all returned rows into a custom `@derive(sql.Row)` type `R`.
+pub fn Select.all_as<D: Dialect, T, R: sql.Row>(s: Select<D, T>) -> Vec<R> needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let built = s.to_sql()?
+    sql.query_as<R>(built.sql, built.params.view_of())?
+}
+
+/// Execute `s` and decode strictly one row into a custom `@derive(sql.Row)` type `R`.
+pub fn Select.one_as<D: Dialect, T, R: sql.Row>(s: Select<D, T>) -> R needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let built = s.to_sql()?
+    sql.query_one<R>(built.sql, built.params.view_of())?
+}
+
+/// Execute `s` and decode at most one row into `Option<R>`.
+pub fn Select.opt_as<D: Dialect, T, R: sql.Row>(s: Select<D, T>) -> Option<R> needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let built = s.to_sql()?
+    sql.query_opt<R>(built.sql, built.params.view_of())?
+}
+
+/// Execute `s` with `LIMIT 1` applied and decode the first row into `Option<R>`.
+pub fn Select.first_as<D: Dialect, T, R: sql.Row>(s: Select<D, T>) -> Option<R> needs { sql.Db } fails { sql.Error } {
+    check_db_dialect<D>()?
+    let limited = s.clone()
+    match limited.limit_val {
+        .Some(0) => {},
+        _ => { limited.limit_val = .Some(1) },
+    }
+    let built = limited.to_sql()?
+    sql.query_opt<R>(built.sql, built.params.view_of())?
 }
 
 /// Execute a single-column scalar `Select<D, T>` and decode the single cell via `sql.FromVal`.

@@ -6,12 +6,12 @@ Just like Drizzle, you only touch dialect-specific modules (`spatter.pg`, `spatt
 
 Spatter sits on top of Blood's first-party `sql` service seam (`sql.Db`, `sql.Val`, `sql.Row`, `sql.Query`), giving you:
 
-- **Drizzle-style `.{ ... }` inserts & updates**: `@derive(spatter.pg.Table)`, `@derive(spatter.mysql.Table)`, and `@derive(spatter.sqlite.Table)` emit `{T}.New` and `{T}.Patch` with field defaults, so `.values(.{ email: "ada@acme.com" })` enforces required columns at compile time, omits `serial` / `identity` / `auto_increment` / `default_sql` / `Option<T>` columns automatically, and `.set(.{ views: .Set(10), bio: .Clear })` rejects `NULL` on `NOT NULL` columns at compile time.
-- **Compile-time column & expression typing** via phantom-typed `spatter.Column<D, T>` and `spatter.Expr<D, T>` — comparing an `i64` column against a `str`, or mixing columns from different dialects, fails at compile time.
+- **Drizzle-style `.{ ... }` inserts, updates & custom projections**: `@derive(spatter.{pg,mysql,sqlite}.Table)` emits `{T}.New`, `{T}.Patch`, and `{T}.select()` / `{T}.insert()` / `{T}.update()` / `{T}.delete()` shortcuts, while `@derive(spatter.Projection)` emits `{R}.select(.{ field: col.pick(), ... }).from(Table.table())` with compile-time field completeness, type-checking, automatic `AS` aliasing, and direct `.all()?` / `.one()?` / `.opt()?` / `.first()?` decoding.
+- **Fluent column & expression operators** (`u.views.gte(10).and(u.email.ilike("%@acme.com"))`, `u.views.desc_nulls_last()`, `t.id.count().gte(1)`) alongside top-level `spatter.*` functions, all phantom-typed on `Column<D, T>` and `Expr<D, T>`.
 - **Compile-time dialect capability gating** via `spatter.Dialect` and capability marker traits (`SupportsReturning`, `SupportsOnConflict`, `SupportsOnDuplicateKey`, `SupportsInsertIgnore`, `SupportsInsertOrConflict`, `SupportsIlike`, `SupportsNullsOrder`, `SupportsDistinctOn`, `SupportsRowLock`, `SupportsUpdateFrom`, `SupportsSchemaQualifier`, `SupportsJsonb`, `SupportsRegex`).
 - **PostgreSQL (`spatter.pg`), MySQL (`spatter.mysql`), and SQLite (`spatter.sqlite`) out of the box**, all sharing one dialect-generic query core.
 - **Drizzle-style programmatic schema & DDL builders** for PostgreSQL (`BIGSERIAL`, `JSONB`, `GIN`/`BTREE`/partial indexes), MySQL (`AUTO_INCREMENT`, `UNSIGNED`, `ENUM`, `ON UPDATE CURRENT_TIMESTAMP`, InnoDB table-level `FOREIGN KEY`, `ENGINE`/`CHARSET`/`COLLATE`), and SQLite (`INTEGER PRIMARY KEY AUTOINCREMENT`, `STRICT`, `WITHOUT ROWID`, partial indexes).
-- **Full SQL builder coverage**: `SELECT` (CTEs, `DISTINCT` / `DISTINCT ON`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS` joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` + `NULLS FIRST`/`LAST`, `LIMIT`/`OFFSET`, `FOR UPDATE`/`FOR SHARE`, subqueries), `INSERT` (single & batch `.{ ... }` with automatic column union, `DEFAULT VALUES` / MySQL `() VALUES ()`, `INSERT IGNORE`, `INSERT OR IGNORE` / `OR REPLACE`, `ON CONFLICT DO NOTHING / DO UPDATE`, `ON DUPLICATE KEY UPDATE`, `RETURNING`), `UPDATE` (`.{ ... }` patches, SQL expressions, `FROM`, unbounded guard, `RETURNING`), and `DELETE` (unbounded guard, `RETURNING`).
+- **Full SQL builder coverage**: `SELECT` (CTEs, `DISTINCT` / `DISTINCT ON`, `INNER`/`LEFT`/`RIGHT`/`FULL`/`CROSS` joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` + `NULLS FIRST`/`LAST`, `LIMIT`/`OFFSET`, `FOR UPDATE`/`FOR SHARE`, subqueries, `.all()` / `.one()` / `.opt()` / `.first()`), `INSERT` (single & batch `.{ ... }` with automatic column union, `DEFAULT VALUES` / MySQL `() VALUES ()`, `INSERT IGNORE`, `INSERT OR IGNORE` / `OR REPLACE`, `ON CONFLICT DO NOTHING / DO UPDATE`, `ON DUPLICATE KEY UPDATE`, `RETURNING`), `UPDATE` (`.{ ... }` patches, SQL expressions, `FROM`, unbounded guard, `RETURNING`), and `DELETE` (unbounded guard, `RETURNING`).
 
 ## Installation
 
@@ -44,6 +44,7 @@ pub struct User {
 
 `@derive(spatter.<dialect>.Table)` (`pg`, `mysql`, or `sqlite`) emits:
 - `User.table()` -> `spatter.Table<D, User, User.New, User.Patch>` and `User.table_as("u")`
+- `User.select()`, `User.insert()`, `User.update()`, `User.delete()` builder shortcuts (equivalent to `spatter.select(User.table())`, etc.)
 - `User.Cols` (`User.cols()`, `User.as_alias("u")`) with phantom-typed `spatter.Column<D, FieldTy>` fields
 - `User.New` (`impl spatter.InsertRow`) — required fields stay required; `serial`, `identity`, `auto_increment`, `default_sql`, and `Option<T>` fields default to `.None`
 - `User.Patch` (`impl spatter.PatchRow`) — non-null fields use `spatter.Field<T>` (`.Unchanged`, `.Set(v)`, `.Default`); nullable fields use `spatter.NullableField<T>` (adding `.Clear`)
@@ -51,25 +52,49 @@ pub struct User {
 - `User.create_table_sql()` and `User.drop_table_sql(opts)`
 - `impl spatter.<dialect>.Table`, `impl spatter.TableMeta`, and `impl sql.Row`
 
-### 2. Query, Insert, Update, Delete (zero dialect prefix)
+### 2. Query, Insert, Update, Delete & Custom Projections
 
 ```blood
 let u = User.cols()
 
-// Typed SELECT (dialect + row type inferred from User.table())
-let users = spatter.select(User.table())
-    .filter(spatter.and(u.views.gte(10), u.email.ilike("%@acme.com")))
-    .order(spatter.desc_nulls_last(u.views))
+// Typed SELECT (use either `User.select()` or `spatter.select(User.table())`)
+let users = User.select()
+    .filter(u.views.gte(10).and(u.email.ilike("%@acme.com")))
+    .order(u.views.desc_nulls_last())
     .limit(20)
     .all()?
 
+// Single-row lookups: `.one()` (strictly 1), `.opt()` (0 or 1), `.first()` (auto LIMIT 1)
+let top_user: Option<User> = User.select()
+    .order(u.views.desc())
+    .first()?
+
+// Typed custom projection via `@derive(spatter.Projection)` + `.{ ... }`
+@derive(spatter.Projection, Eq, Show)
+pub struct UserCard {
+    pub email: str,
+    pub bio: Option<str>,
+    @spatter.Projection(column: "total_views")
+    pub views: i64,
+}
+
+let cards: Vec<UserCard> = UserCard.select(.{
+    email: u.email.lower().pick(),
+    bio: u.bio.pick(),
+    views: u.views.pick(),
+})
+    .from(User.table())
+    .filter(u.views.gte(10))
+    .order(u.views.desc())
+    .all()?
+
 // INSERT with `.{ ... }` — serial `id`, nullable `bio`, defaulted `views` can be omitted
-let saved = spatter.insert(User.table())
+let saved = User.insert()
     .values(.{ email: "ada@acme.com" })
     .returning_one()?
 
 // Batch INSERT with `.{ ... }` + upsert (computes column union automatically)
-let batch = spatter.insert(User.table())
+let batch = User.insert()
     .values_many([
         .{ email: "ada@acme.com" },
         .{ email: "grace@acme.com", bio: .Some("compiler"), views: .Some(5) },
@@ -78,20 +103,20 @@ let batch = spatter.insert(User.table())
     .returning_rows()?
 
 // UPDATE with `.{ ... }` patch (omitted fields stay `.Unchanged`; `.Clear` is compile-time gated to nullable columns)
-let changed = spatter.update(User.table())
+let changed = User.update()
     .set(.{ bio: .Clear, views: .Set(10) })
     .filter(u.id.eq(saved.id))
     .exec()?
 
-// Combine `.set(.{ ... })` with SQL expressions like `views = views + 1`
-let bumped = spatter.update(User.table())
+// Combine `.set(.{ ... })` with fluent SQL expressions like `views = views + 1`
+let bumped = User.update()
     .set(.{ bio: .Set("active") })
-    .set_expr(u.views, spatter.add_i64(u.views, 1))
+    .set_expr(u.views, u.views.add_i64(1))
     .filter(u.id.eq(saved.id))
     .returning_one()?
 
 // DELETE with RETURNING
-let deleted = spatter.delete(User.table())
+let deleted = User.delete()
     .filter(u.id.eq(saved.id))
     .returning_opt()?
 

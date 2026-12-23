@@ -585,25 +585,99 @@ pub fn sub_i64<D>(col: Column<D, i64>, delta: i64) -> Expr<D, i64> from {} {
 }
 
 // ---------------------------------------------------------------------------
-// Fluent companion methods on Column<D, T> and Expr<D, bool>
+// Fluent companion methods on Column<D, T> and Expr<D, T>
 // ---------------------------------------------------------------------------
 
+// Column vs value
 pub fn Column.eq<D, T: sql.ToVal>(col: Column<D, T>, v: T) -> Expr<D, bool> from {} { spatter.eq(col, v) }
 pub fn Column.ne<D, T: sql.ToVal>(col: Column<D, T>, v: T) -> Expr<D, bool> from {} { spatter.ne(col, v) }
 pub fn Column.lt<D, T: sql.ToVal>(col: Column<D, T>, v: T) -> Expr<D, bool> from {} { spatter.lt(col, v) }
 pub fn Column.lte<D, T: sql.ToVal>(col: Column<D, T>, v: T) -> Expr<D, bool> from {} { spatter.lte(col, v) }
 pub fn Column.gt<D, T: sql.ToVal>(col: Column<D, T>, v: T) -> Expr<D, bool> from {} { spatter.gt(col, v) }
 pub fn Column.gte<D, T: sql.ToVal>(col: Column<D, T>, v: T) -> Expr<D, bool> from {} { spatter.gte(col, v) }
+
+// Nullable Column<D, Option<T>> vs non-null T
+pub fn Column.eq_some<D, T: sql.ToVal>(col: Column<D, Option<T>>, v: T) -> Expr<D, bool> from {} { spatter.eq_some(col, v) }
+pub fn Column.ne_some<D, T: sql.ToVal>(col: Column<D, Option<T>>, v: T) -> Expr<D, bool> from {} { spatter.ne_some(col, v) }
+pub fn Column.lt_some<D, T: sql.ToVal>(col: Column<D, Option<T>>, v: T) -> Expr<D, bool> from {} { spatter.lt_some(col, v) }
+pub fn Column.lte_some<D, T: sql.ToVal>(col: Column<D, Option<T>>, v: T) -> Expr<D, bool> from {} { spatter.lte_some(col, v) }
+pub fn Column.gt_some<D, T: sql.ToVal>(col: Column<D, Option<T>>, v: T) -> Expr<D, bool> from {} { spatter.gt_some(col, v) }
+pub fn Column.gte_some<D, T: sql.ToVal>(col: Column<D, Option<T>>, v: T) -> Expr<D, bool> from {} { spatter.gte_some(col, v) }
+
+// Column vs Column
 pub fn Column.eq_col<D, T>(col: Column<D, T>, rhs: Column<D, T>) -> Expr<D, bool> from {} { spatter.eq_col(col, rhs) }
+pub fn Column.ne_col<D, T>(col: Column<D, T>, rhs: Column<D, T>) -> Expr<D, bool> from {} { spatter.ne_col(col, rhs) }
+pub fn Column.lt_col<D, T>(col: Column<D, T>, rhs: Column<D, T>) -> Expr<D, bool> from {} { spatter.lt_col(col, rhs) }
+pub fn Column.lte_col<D, T>(col: Column<D, T>, rhs: Column<D, T>) -> Expr<D, bool> from {} { spatter.lte_col(col, rhs) }
+pub fn Column.gt_col<D, T>(col: Column<D, T>, rhs: Column<D, T>) -> Expr<D, bool> from {} { spatter.gt_col(col, rhs) }
+pub fn Column.gte_col<D, T>(col: Column<D, T>, rhs: Column<D, T>) -> Expr<D, bool> from {} { spatter.gte_col(col, rhs) }
+pub fn Column.eq_col_opt<D, T>(col: Column<D, Option<T>>, rhs: Column<D, T>) -> Expr<D, bool> from {} { spatter.eq_col_opt(col, rhs) }
+
+// Null, range, membership, and pattern operators
 pub fn Column.is_null<D, T>(col: Column<D, T>) -> Expr<D, bool> from {} { spatter.is_null(col) }
 pub fn Column.is_not_null<D, T>(col: Column<D, T>) -> Expr<D, bool> from {} { spatter.is_not_null(col) }
 pub fn Column.in_array<D, T: sql.ToVal>(col: Column<D, T>, vals: [T]) -> Expr<D, bool> from {} { spatter.in_array(col, vals) }
 pub fn Column.not_in_array<D, T: sql.ToVal>(col: Column<D, T>, vals: [T]) -> Expr<D, bool> from {} { spatter.not_in_array(col, vals) }
 pub fn Column.between<D, T: sql.ToVal>(col: Column<D, T>, lo: T, hi: T) -> Expr<D, bool> from {} { spatter.between(col, lo, hi) }
+pub fn Column.not_between<D, T: sql.ToVal>(col: Column<D, T>, lo: T, hi: T) -> Expr<D, bool> from {} { spatter.not_between(col, lo, hi) }
 pub fn Column.like<D>(col: Column<D, str>, pattern: str) -> Expr<D, bool> from {} { spatter.like(col, pattern) }
+pub fn Column.not_like<D>(col: Column<D, str>, pattern: str) -> Expr<D, bool> from {} { spatter.not_like(col, pattern) }
 pub fn Column.ilike<D: SupportsIlike>(col: Column<D, str>, pattern: str) -> Expr<D, bool> from {} { spatter.ilike(col, pattern) }
+pub fn Column.not_ilike<D: SupportsIlike>(col: Column<D, str>, pattern: str) -> Expr<D, bool> from {} { spatter.not_ilike(col, pattern) }
+
+// Dialect-capability JSONB and regex operators
+pub fn Column.jsonb_contains<D: SupportsJsonb>(col: Column<D, str>, json_str: str) -> Expr<D, bool> from {} { spatter.jsonb_contains(col, json_str) }
+pub fn Column.jsonb_has_key<D: SupportsJsonb>(col: Column<D, str>, key: str) -> Expr<D, bool> from {} { spatter.jsonb_has_key(col, key) }
+pub fn Column.jsonb_field_text<D: SupportsJsonb>(col: Column<D, str>, key: str) -> Expr<D, str> from {} { spatter.jsonb_field_text(col, key) }
+pub fn Column.regex_match<D: SupportsRegex>(col: Column<D, str>, pattern: str) -> Expr<D, bool> from {} { spatter.regex_match(col, pattern) }
+pub fn Column.regex_imatch<D: SupportsRegex>(col: Column<D, str>, pattern: str) -> Expr<D, bool> from {} { spatter.regex_imatch(col, pattern) }
+
+// Aggregates, SQL functions, arithmetic, and expression lift
+pub fn Column.count<D, T>(col: Column<D, T>) -> Expr<D, i64> from {} { spatter.count(col) }
+pub fn Column.count_distinct<D, T>(col: Column<D, T>) -> Expr<D, i64> from {} { spatter.count_distinct(col) }
+pub fn Column.sum<D, T>(col: Column<D, T>) -> Expr<D, Option<i64>> from {} { spatter.sum(col) }
+pub fn Column.avg<D, T>(col: Column<D, T>) -> Expr<D, Option<f64>> from {} { spatter.avg(col) }
+pub fn Column.min<D, T>(col: Column<D, T>) -> Expr<D, Option<T>> from {} { spatter.min(col) }
+pub fn Column.max<D, T>(col: Column<D, T>) -> Expr<D, Option<T>> from {} { spatter.max(col) }
+pub fn Column.coalesce<D, T: sql.ToVal>(col: Column<D, Option<T>>, fallback: T) -> Expr<D, T> from {} { spatter.coalesce(col, fallback) }
+pub fn Column.lower<D>(col: Column<D, str>) -> Expr<D, str> from {} { spatter.lower(col) }
+pub fn Column.upper<D>(col: Column<D, str>) -> Expr<D, str> from {} { spatter.upper(col) }
+pub fn Column.add_i64<D>(col: Column<D, i64>, delta: i64) -> Expr<D, i64> from {} { spatter.add_i64(col, delta) }
+pub fn Column.sub_i64<D>(col: Column<D, i64>, delta: i64) -> Expr<D, i64> from {} { spatter.sub_i64(col, delta) }
 pub fn Column.to_expr<D, T>(col: Column<D, T>) -> Expr<D, T> from {} { spatter.col_expr(col) }
 
+// Boolean combinators on Expr<D, bool>
 pub fn Expr.and<D>(lhs: Expr<D, bool>, rhs: Expr<D, bool>) -> Expr<D, bool> from {} { spatter.and(lhs, rhs) }
 pub fn Expr.or<D>(lhs: Expr<D, bool>, rhs: Expr<D, bool>) -> Expr<D, bool> from {} { spatter.or(lhs, rhs) }
 pub fn Expr.not<D>(e: Expr<D, bool>) -> Expr<D, bool> from {} { spatter.not(e) }
+
+// Value & expression comparisons on Expr<D, T> (ideal for HAVING / computed expressions)
+pub fn Expr.eq<D, T: sql.ToVal>(lhs: Expr<D, T>, v: T) -> Expr<D, bool> from {} { spatter.eq_expr(lhs, spatter.val<D, T>(v)) }
+pub fn Expr.ne<D, T: sql.ToVal>(lhs: Expr<D, T>, v: T) -> Expr<D, bool> from {} { spatter.ne_expr(lhs, spatter.val<D, T>(v)) }
+pub fn Expr.lt<D, T: sql.ToVal>(lhs: Expr<D, T>, v: T) -> Expr<D, bool> from {} { spatter.lt_expr(lhs, spatter.val<D, T>(v)) }
+pub fn Expr.lte<D, T: sql.ToVal>(lhs: Expr<D, T>, v: T) -> Expr<D, bool> from {} { spatter.lte_expr(lhs, spatter.val<D, T>(v)) }
+pub fn Expr.gt<D, T: sql.ToVal>(lhs: Expr<D, T>, v: T) -> Expr<D, bool> from {} { spatter.gt_expr(lhs, spatter.val<D, T>(v)) }
+pub fn Expr.gte<D, T: sql.ToVal>(lhs: Expr<D, T>, v: T) -> Expr<D, bool> from {} { spatter.gte_expr(lhs, spatter.val<D, T>(v)) }
+
+pub fn Expr.eq_expr<D, T>(lhs: Expr<D, T>, rhs: Expr<D, T>) -> Expr<D, bool> from {} { spatter.eq_expr(lhs, rhs) }
+pub fn Expr.ne_expr<D, T>(lhs: Expr<D, T>, rhs: Expr<D, T>) -> Expr<D, bool> from {} { spatter.ne_expr(lhs, rhs) }
+pub fn Expr.lt_expr<D, T>(lhs: Expr<D, T>, rhs: Expr<D, T>) -> Expr<D, bool> from {} { spatter.lt_expr(lhs, rhs) }
+pub fn Expr.lte_expr<D, T>(lhs: Expr<D, T>, rhs: Expr<D, T>) -> Expr<D, bool> from {} { spatter.lte_expr(lhs, rhs) }
+pub fn Expr.gt_expr<D, T>(lhs: Expr<D, T>, rhs: Expr<D, T>) -> Expr<D, bool> from {} { spatter.gt_expr(lhs, rhs) }
+pub fn Expr.gte_expr<D, T>(lhs: Expr<D, T>, rhs: Expr<D, T>) -> Expr<D, bool> from {} { spatter.gte_expr(lhs, rhs) }
+
+// Ordering on Expr<D, T>
+pub fn Expr.asc<D, T>(e: Expr<D, T>) -> OrderBy<D> from {} { spatter.asc_expr(e) }
+pub fn Expr.desc<D, T>(e: Expr<D, T>) -> OrderBy<D> from {} { spatter.desc_expr(e) }
+pub fn Expr.asc_nulls_first<D: SupportsNullsOrder, T>(e: Expr<D, T>) -> OrderBy<D> from {} {
+    OrderBy { frag: e.frag.clone(), dir: .Asc, nulls: .First }
+}
+pub fn Expr.asc_nulls_last<D: SupportsNullsOrder, T>(e: Expr<D, T>) -> OrderBy<D> from {} {
+    OrderBy { frag: e.frag.clone(), dir: .Asc, nulls: .Last }
+}
+pub fn Expr.desc_nulls_first<D: SupportsNullsOrder, T>(e: Expr<D, T>) -> OrderBy<D> from {} {
+    OrderBy { frag: e.frag.clone(), dir: .Desc, nulls: .First }
+}
+pub fn Expr.desc_nulls_last<D: SupportsNullsOrder, T>(e: Expr<D, T>) -> OrderBy<D> from {} {
+    OrderBy { frag: e.frag.clone(), dir: .Desc, nulls: .Last }
+}

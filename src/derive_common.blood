@@ -452,6 +452,14 @@ priv struct CoreUses {
     priv dialect: std.meta.Def,
     priv column: std.meta.Def,
     priv table: std.meta.Def,
+    priv select_ty: std.meta.Def,
+    priv insert_ty: std.meta.Def,
+    priv update_ty: std.meta.Def,
+    priv delete_ty: std.meta.Def,
+    priv select_fn: std.meta.Def,
+    priv insert_fn: std.meta.Def,
+    priv update_fn: std.meta.Def,
+    priv delete_fn: std.meta.Def,
     priv assignment: std.meta.Def,
     priv drop_options: std.meta.Def,
     priv spatter_table: std.meta.Def,
@@ -484,6 +492,14 @@ priv fn load_core_uses(
         dialect: std.meta.declared_use(s, spec.dialect_path)?,
         column: std.meta.declared_use(s, "spatter.Column")?,
         table: std.meta.declared_use(s, "spatter.Table")?,
+        select_ty: std.meta.declared_use(s, "spatter.Select")?,
+        insert_ty: std.meta.declared_use(s, "spatter.Insert")?,
+        update_ty: std.meta.declared_use(s, "spatter.Update")?,
+        delete_ty: std.meta.declared_use(s, "spatter.Delete")?,
+        select_fn: std.meta.declared_use(s, "spatter.select")?,
+        insert_fn: std.meta.declared_use(s, "spatter.insert")?,
+        update_fn: std.meta.declared_use(s, "spatter.update")?,
+        delete_fn: std.meta.declared_use(s, "spatter.delete")?,
         assignment: std.meta.declared_use(s, "spatter.Assignment")?,
         drop_options: std.meta.declared_use(s, "spatter.DropOptions")?,
         spatter_table: std.meta.declared_use(s, "spatter.TableMeta")?,
@@ -614,6 +630,10 @@ pub fn spatter.internal.emit_table_derive_plan(
         mut b,
         .Named { def: u.table, args: [dialect_ty, target_ty, new_struct_ty, patch_struct_ty] },
     )
+    let select_ret_ty = std.meta.push_ty(mut b, .Named { def: u.select_ty, args: [dialect_ty, target_ty] })
+    let insert_ret_ty = std.meta.push_ty(mut b, .Named { def: u.insert_ty, args: [dialect_ty, target_ty, new_struct_ty] })
+    let update_ret_ty = std.meta.push_ty(mut b, .Named { def: u.update_ty, args: [dialect_ty, target_ty, patch_struct_ty] })
+    let delete_ret_ty = std.meta.push_ty(mut b, .Named { def: u.delete_ty, args: [dialect_ty, target_ty] })
     let assign_ty = std.meta.push_ty(mut b, .Named { def: u.assignment, args: [dialect_ty] })
     let vec_assign_ty = std.meta.push_ty(mut b, .Named { def: u.vec, args: [assign_ty] })
 
@@ -723,6 +743,10 @@ pub fn spatter.internal.emit_table_derive_plan(
     let as_alias_body: std.meta.Expr = quote { $cols_struct_def { ..$alias_inits } }
     let table_body: std.meta.Expr = quote { $(u.derive_table)::<$(dialect_ty), $(target_ty), $(new_struct_ty), $(patch_struct_ty)>($schema_opt_expr, $tname, $col_names_body) }
     let table_as_body: std.meta.Expr = quote { $(u.derive_table_alias)::<$(dialect_ty), $(target_ty), $(new_struct_ty), $(patch_struct_ty)>($schema_opt_expr, $tname, $p0, $col_names_body) }
+    let select_body: std.meta.Expr = quote { $(u.select_fn)::<$(dialect_ty), $(target_ty), $(new_struct_ty), $(patch_struct_ty)>($table_body) }
+    let insert_body: std.meta.Expr = quote { $(u.insert_fn)::<$(dialect_ty), $(target_ty), $(new_struct_ty), $(patch_struct_ty)>($table_body) }
+    let update_body: std.meta.Expr = quote { $(u.update_fn)::<$(dialect_ty), $(target_ty), $(new_struct_ty), $(patch_struct_ty)>($table_body) }
+    let delete_body: std.meta.Expr = quote { $(u.delete_fn)::<$(dialect_ty), $(target_ty), $(new_struct_ty), $(patch_struct_ty)>($table_body) }
     let pk_body: std.meta.Expr = quote { $(u.derive_col)::<$(dialect_ty), $(pk_field_ty)>($schema_opt_expr, $tname, $pk_col_name) }
     let tname_body = std.meta.str_lit(mut b, tname)
     let pkcol_body = std.meta.str_lit(mut b, pk_col_name)
@@ -746,6 +770,10 @@ pub fn spatter.internal.emit_table_derive_plan(
     items.push(meta_fn(owner.concat(".as_alias"), [meta_param("alias", str_ty)], cols_struct_ty, as_alias_body))
     items.push(meta_fn(owner.concat(".table"), [], table_ty, table_body))
     items.push(meta_fn(owner.concat(".table_as"), [meta_param("alias", str_ty)], table_ty, table_as_body))
+    items.push(meta_fn(owner.concat(".select"), [], select_ret_ty, select_body))
+    items.push(meta_fn(owner.concat(".insert"), [], insert_ret_ty, insert_body))
+    items.push(meta_fn(owner.concat(".update"), [], update_ret_ty, update_body))
+    items.push(meta_fn(owner.concat(".delete"), [], delete_ret_ty, delete_body))
     items.push(meta_fn(owner.concat(".pk"), [], pk_col_ty, pk_body))
     items.push(meta_fn(owner.concat(".table_name"), [], str_ty, tname_body))
     items.push(meta_fn(owner.concat(".schema_name"), [], opt_str_ty, schema_opt_expr))

@@ -566,6 +566,26 @@ pub fn Column.desc<D, T>(col: Column<D, T>) -> OrderBy<D> from {} {
     spatter.desc(col)
 }
 
+/// Fluent method on `Column<D, T>` for ascending order with `NULLS FIRST` (`D: SupportsNullsOrder`).
+pub fn Column.asc_nulls_first<D: SupportsNullsOrder, T>(col: Column<D, T>) -> OrderBy<D> from {} {
+    spatter.asc_nulls_first(col)
+}
+
+/// Fluent method on `Column<D, T>` for ascending order with `NULLS LAST` (`D: SupportsNullsOrder`).
+pub fn Column.asc_nulls_last<D: SupportsNullsOrder, T>(col: Column<D, T>) -> OrderBy<D> from {} {
+    spatter.asc_nulls_last(col)
+}
+
+/// Fluent method on `Column<D, T>` for descending order with `NULLS FIRST` (`D: SupportsNullsOrder`).
+pub fn Column.desc_nulls_first<D: SupportsNullsOrder, T>(col: Column<D, T>) -> OrderBy<D> from {} {
+    spatter.desc_nulls_first(col)
+}
+
+/// Fluent method on `Column<D, T>` for descending order with `NULLS LAST` (`D: SupportsNullsOrder`).
+pub fn Column.desc_nulls_last<D: SupportsNullsOrder, T>(col: Column<D, T>) -> OrderBy<D> from {} {
+    spatter.desc_nulls_last(col)
+}
+
 /// Render an `OrderBy<D>` item into `out`.
 pub fn OrderBy.write_to<D>(item: OrderBy<D>, mut out: SqlFragment) from {} {
     out.push_fragment(item.frag)
