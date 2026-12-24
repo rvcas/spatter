@@ -54,6 +54,9 @@ jobs:
       - name: Verify toolchain
         run: blood --version
 
+      - name: Fetch packages
+        run: blood pkg fetch
+
       - name: Check
         run: blood check
 
