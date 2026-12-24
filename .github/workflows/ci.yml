@@ -14,7 +14,7 @@ env:
 
 jobs:
   blood:
-    name: Blood (${{ env.BLOOD_VERSION }}) + SQLite + PostgreSQL
+    name: Blood + SQLite + PostgreSQL
     runs-on: ubuntu-latest
     services:
       postgres:
