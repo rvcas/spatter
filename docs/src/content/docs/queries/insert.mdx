@@ -43,7 +43,7 @@ Missing nullable columns bind `NULL`. Missing non-null defaulted columns emit `D
 
     let _ = User.insert()
         .values(.{ email: "ada@acme.com" })
-        .on_conflict_do_nothing(["email"])
+        .on_conflict_target_do_nothing(["email"])
         .exec()?
 
     let upserted = User.insert()

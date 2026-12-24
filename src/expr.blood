@@ -681,3 +681,13 @@ pub fn Expr.desc_nulls_first<D: SupportsNullsOrder, T>(e: Expr<D, T>) -> OrderBy
 pub fn Expr.desc_nulls_last<D: SupportsNullsOrder, T>(e: Expr<D, T>) -> OrderBy<D> from {} {
     OrderBy { frag: e.frag.clone(), dir: .Desc, nulls: .Last }
 }
+
+/// Coalesce a nullable SQL expression (`COALESCE(expr, $1)`), e.g. `p.views.sum().coalesce(0)`.
+pub fn Expr.coalesce<D, T: sql.ToVal>(e: Expr<D, Option<T>>, fallback: T) -> Expr<D, T> from {} {
+    let f = SqlFragment.lit("COALESCE(")
+    f.push_fragment(e.frag)
+    f.push_lit(", ")
+    f.push_to_val(fallback)
+    f.push_lit(")")
+    Expr { frag: move f }
+}

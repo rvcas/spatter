@@ -1,0 +1,313 @@
+/// Live PostgreSQL integration tests executing Spatter's generated DDL and queries
+/// against a real PostgreSQL instance when `SPATTER_PG_URL` is set in the environment.
+/// When `SPATTER_PG_URL` is unset, tests return immediately so offline `blood test`
+/// stays zero-setup.
+namespace spatter.pg_integration_tests
+
+// --- Schema 1: DDL, inserts, conflict handling, operators, JSONB, regex, projections ---
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "users", schema: "spatter_live_queries")
+pub struct QueryPgUser {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(unique: true, col_type: "varchar(255)")
+    pub email: str,
+    pub bio: Option<str>,
+    @spatter.pg.Table(col_type: "jsonb", default_sql: "'{}'::jsonb")
+    pub meta: str,
+    @spatter.pg.Table(default_sql: "0")
+    pub views: i64,
+}
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "posts", schema: "spatter_live_queries")
+pub struct QueryPgPost {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(references: "spatter_live_queries.users.id", on_delete: "CASCADE")
+    pub author_id: i64,
+    pub title: str,
+    // INTEGER in PostgreSQL so SUM(likes) returns BIGINT (i64) rather than NUMERIC
+    @spatter.pg.Table(default_sql: "0")
+    pub likes: i32,
+}
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "ticks", schema: "spatter_live_queries")
+pub struct QueryPgTick {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(default_sql: "'ok'")
+    pub label: str,
+}
+
+@derive(spatter.Projection, Eq, Show)
+pub struct PgAuthorStats {
+    pub email: str,
+    @spatter.Projection(column: "post_count")
+    pub posts: i64,
+    pub total_likes: i64,
+}
+
+// --- Schema 2: Isolated schema for parallel UPDATE, DELETE, and transaction tests ---
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "users", schema: "spatter_live_mutations")
+pub struct MutPgUser {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(unique: true, col_type: "varchar(255)")
+    pub email: str,
+    pub bio: Option<str>,
+    @spatter.pg.Table(default_sql: "0")
+    pub views: i64,
+}
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "posts", schema: "spatter_live_mutations")
+pub struct MutPgPost {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(references: "spatter_live_mutations.users.id", on_delete: "CASCADE")
+    pub author_id: i64,
+    pub title: str,
+    @spatter.pg.Table(default_sql: "0")
+    pub likes: i32,
+}
+
+test "live PostgreSQL: DDL, INSERT/RETURNING, DEFAULT VALUES, ON CONFLICT, ILIKE, JSONB, regex, projections" {
+    let maybe_url = provide { std.sys.Env.Snapshot } {
+        std.sys.Env.var_non_empty("SPATTER_PG_URL")
+    }
+    let url = match maybe_url {
+        .Some(u) => u,
+        .None => return,
+    }
+
+    let u = QueryPgUser.cols()
+    let p = QueryPgPost.cols()
+
+    provide {
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql.exec("DROP SCHEMA IF EXISTS \"spatter_live_queries\" CASCADE", [])?
+            let _ = sql.exec("CREATE SCHEMA \"spatter_live_queries\"", [])?
+            let _ = sql.exec(QueryPgUser.create_table_sql(), [])?
+            let _ = sql.exec(QueryPgPost.create_table_sql(), [])?
+            let _ = sql.exec(QueryPgTick.create_table_sql(), [])?
+
+            // Single-row insert with defaults + RETURNING
+            let ada = QueryPgUser.insert()
+                .values(.{
+                    email: "ada@acme.com",
+                    meta: .Some("{\"role\":\"admin\",\"active\":true}"),
+                })
+                .returning_one()?
+            assert ada.id == 1
+            assert ada.email == "ada@acme.com"
+            assert ada.bio == .None
+            assert ada.views == 0
+
+            // Heterogeneous multi-row batch using DEFAULT and NULL
+            let batch = QueryPgUser.insert()
+                .values_many([
+                    .{ email: "grace@acme.com" },
+                    .{
+                        email: "linus@kernel.org",
+                        bio: .Some("systems"),
+                        meta: .Some("{\"role\":\"maintainer\"}"),
+                        views: .Some(50),
+                    },
+                ])
+                .returning_rows()?
+            assert batch.len() == 2
+            assert batch[0].email == "grace@acme.com"
+            assert batch[0].views == 0
+            assert batch[1].views == 50
+
+            // All-defaulted insert (DEFAULT VALUES RETURNING)
+            let tick = QueryPgTick.insert().values(.{}).returning_one()?
+            assert tick.id == 1
+            assert tick.label == "ok"
+
+            // ON CONFLICT DO NOTHING and DO UPDATE + EXCLUDED
+            let ignored = QueryPgUser.insert()
+                .values(.{ email: "ada@acme.com" })
+                .on_conflict_target_do_nothing(["email"])
+                .exec()?
+            assert ignored == 0
+
+            let upserted = QueryPgUser.insert()
+                .values(.{ email: "ada@acme.com", bio: .Some("pioneer") })
+                .on_conflict_do_update(["email"], [spatter.set_excluded(u.bio)])
+                .returning_one()?
+            assert upserted.id == 1
+            assert upserted.bio == .Some("pioneer")
+
+            // ILIKE, NULLS LAST, JSONB, regex, and .first()
+            let acme = QueryPgUser.select()
+                .filter(u.email.ilike("%@ACME.COM"))
+                .order(u.bio.asc_nulls_last())
+                .all()?
+            assert acme.len() == 2
+            assert acme[0].email == "ada@acme.com"
+            assert acme[1].email == "grace@acme.com"
+
+            let admins = QueryPgUser.select()
+                .filter(u.meta.jsonb_contains("{\"active\":true}").and(u.meta.jsonb_has_key("role")))
+                .all()?
+            assert admins.len() == 1
+            assert admins[0].email == "ada@acme.com"
+
+            let role = spatter.select_scalar(QueryPgUser.table(), u.meta.jsonb_field_text("role"))
+                .filter(u.email.regex_imatch("^ADA@"))
+                .scalar()?
+            assert role == "admin"
+
+            let matched = QueryPgUser.select()
+                .filter(u.email.regex_match("^[a-z]+@kernel\\.org$"))
+                .first()?
+            assert matched is .Some(_)
+
+            // Insert posts for DISTINCT ON and @derive(spatter.Projection)
+            let _ = QueryPgPost.insert()
+                .values_many([
+                    .{ author_id: ada.id, title: "a1", likes: .Some(10) },
+                    .{ author_id: ada.id, title: "a2", likes: .Some(25) },
+                    .{ author_id: batch[0].id, title: "g1", likes: .Some(5) },
+                ])
+                .exec()?
+
+            let top_per_author = QueryPgPost.select()
+                .distinct_on([p.author_id.select()])
+                .order(p.author_id.asc())
+                .order(p.likes.desc())
+                .all()?
+            assert top_per_author.len() == 2
+            assert top_per_author[0].title == "a2"
+            assert top_per_author[1].title == "g1"
+
+            let cnt = p.id.count()
+            let sum_likes = p.likes.sum()
+            let stats: Vec<PgAuthorStats> = PgAuthorStats.select(.{
+                email: u.email.pick(),
+                posts: cnt.pick(),
+                total_likes: sum_likes.coalesce(0).pick(),
+            })
+                .from(QueryPgUser.table())
+                .inner_join(QueryPgPost.table(), p.author_id.eq_col(u.id))
+                .group_by([u.email.select()])
+                .having(cnt.gte(1))
+                .order(cnt.desc())
+                .all()?
+            assert stats.len() == 2
+            assert stats[0] == PgAuthorStats { email: "ada@acme.com", posts: 2, total_likes: 35 }
+            assert stats[1] == PgAuthorStats { email: "grace@acme.com", posts: 1, total_likes: 5 }
+
+            let _ = sql.exec("DROP SCHEMA IF EXISTS \"spatter_live_queries\" CASCADE", [])?
+        }
+    }
+}
+
+test "live PostgreSQL: UPDATE patches/.Default/FROM, DELETE subquery, transactions & FOR UPDATE" {
+    let maybe_url = provide { std.sys.Env.Snapshot } {
+        std.sys.Env.var_non_empty("SPATTER_PG_URL")
+    }
+    let url = match maybe_url {
+        .Some(u) => u,
+        .None => return,
+    }
+
+    let u = MutPgUser.cols()
+    let p = MutPgPost.cols()
+
+    provide {
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql.exec("DROP SCHEMA IF EXISTS \"spatter_live_mutations\" CASCADE", [])?
+            let _ = sql.exec("CREATE SCHEMA \"spatter_live_mutations\"", [])?
+            let _ = sql.exec(MutPgUser.create_table_sql(), [])?
+            let _ = sql.exec(MutPgPost.create_table_sql(), [])?
+
+            let ada = MutPgUser.insert()
+                .values(.{ email: "ada@acme.com", bio: .Some("initial"), views: .Some(100) })
+                .returning_one()?
+            let _ = MutPgPost.insert()
+                .values(.{ author_id: ada.id, title: "featured", likes: .Some(42) })
+                .exec()?
+
+            // UPDATE with .Clear (NULL), .Default (SQL DEFAULT), and .set_expr
+            let reset_row = MutPgUser.update()
+                .set(.{ bio: .Clear, views: .Default })
+                .filter(u.id.eq(ada.id))
+                .returning_one()?
+            assert reset_row.bio == .None
+            assert reset_row.views == 0
+
+            let bumped = MutPgUser.update()
+                .set_expr(u.views, u.views.add_i64(7))
+                .filter(u.id.eq(ada.id))
+                .returning_one()?
+            assert bumped.views == 7
+
+            // UPDATE ... FROM
+            let updated_from = MutPgUser.update()
+                .set(.{ bio: .Set("has featured post") })
+                .from(MutPgPost.table())
+                .filter(p.author_id.eq_col(u.id).and(p.likes.gte(40)))
+                .returning_one()?
+            assert updated_from.bio == .Some("has featured post")
+
+            // Transaction with FOR UPDATE + commit
+            let locked_views = sql.tx() { tx =>
+                provide { sql.InTx(tx.id()) } {
+                    let row = MutPgUser.select()
+                        .filter(u.id.eq(ada.id))
+                        .for_update()
+                        .one()?
+                    let after = MutPgUser.update()
+                        .set_expr(u.views, u.views.add_i64(3))
+                        .filter(u.id.eq(row.id))
+                        .returning_one()?
+                    after.views
+                }
+            }?
+            assert locked_views == 10
+
+            // DELETE with subquery + RETURNING
+            let featured_authors = spatter.select_scalar(MutPgPost.table(), p.author_id.to_expr())
+                .filter(p.likes.gte(40))
+            let deleted = MutPgUser.delete()
+                .filter(u.id.in_subquery(featured_authors))
+                .returning_rows()?
+            assert deleted.len() == 1
+            assert deleted[0].id == ada.id
+
+            // Cascade deleted the child post too
+            let remaining_posts = spatter.select_scalar(MutPgPost.table(), spatter.count_all())
+                .scalar()?
+            assert remaining_posts == 0
+
+            let _ = sql.exec("DROP SCHEMA IF EXISTS \"spatter_live_mutations\" CASCADE", [])?
+        }
+    }
+}
