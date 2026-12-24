@@ -311,3 +311,141 @@ test "live PostgreSQL: UPDATE patches/.Default/FROM, DELETE subquery, transactio
         }
     }
 }
+
+// --- Schema 3: Isolated schema for live PostgreSQL introspection, push, and migration tests ---
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "accounts", schema: "spatter_live_migrations")
+pub struct MigPgAccountV1 {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(unique: true, col_type: "varchar(255)")
+    pub email: str,
+    pub bio: Option<str>,
+    @spatter.pg.Table(col_type: "jsonb", default_sql: "'{}'::jsonb")
+    pub meta: str,
+    @spatter.pg.Table(default_sql: "0")
+    pub score: i32,
+}
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "accounts", schema: "spatter_live_migrations")
+pub struct MigPgAccountV2 {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(unique: true, col_type: "varchar(320)")
+    pub email: str,
+    pub bio: Option<str>,
+    @spatter.pg.Table(col_type: "jsonb", default_sql: "'{}'::jsonb")
+    pub meta: str,
+    @spatter.pg.Table(default_sql: "10")
+    pub score: i64,
+    pub role: Option<str>,
+}
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "accounts", schema: "spatter_live_migrations")
+pub struct MigPgAccountV3 {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(unique: true, col_type: "varchar(320)")
+    pub email: str,
+    @spatter.pg.Table(default_sql: "10")
+    pub score: i64,
+}
+
+test "live PostgreSQL: introspect, push, idempotency, schema evolution, and destructive guard" {
+    let maybe_url = provide { std.sys.Env.Snapshot } {
+        std.sys.Env.var_non_empty("SPATTER_PG_URL")
+    }
+    let url = match maybe_url {
+        .Some(u) => u,
+        .None => return,
+    }
+
+    provide {
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+
+        provide { sql.pg.Pooled(pool) } {
+            let sch = "spatter_live_migrations"
+            let _ = sql.exec("DROP SCHEMA IF EXISTS \"spatter_live_migrations\" CASCADE", [])?
+
+            let s1 = spatter.Schema.new([
+                MigPgAccountV1.schema()
+                    .with_index(spatter.IndexDef {
+                        name: "idx_mig_pg_accounts_score",
+                        table: "accounts",
+                        columns: ["score"],
+                    })
+                    .with_index(spatter.IndexDef {
+                        name: "idx_mig_pg_accounts_bio_present",
+                        table: "accounts",
+                        columns: ["email"],
+                        where_sql: .Some("bio IS NOT NULL"),
+                    }),
+            ])
+
+            // 1. Push v1 into fresh schema (auto-creates schema + table + indexes)
+            let p1 = spatter.pg.push(s1, sch)?
+            assert p1.statements.len() == 3
+
+            // 2. Round-trip idempotency against live Postgres information_schema + pg_index
+            let idemp1 = spatter.pg.plan_push(s1, sch)?
+            assert idemp1.is_empty()
+
+            // 3. Insert data
+            let ada = MigPgAccountV1.insert()
+                .values(.{ email: "ada@acme.com", bio: .Some("pioneer"), score: .Some(42i32) })
+                .returning_one()?
+            assert ada.id == 1
+
+            // 4. Evolve to v2 (widen varchar(255)->varchar(320), i32->i64, change default, add col, swap indexes)
+            let s2 = spatter.Schema.new([
+                MigPgAccountV2.schema().with_index(spatter.IndexDef {
+                    name: "idx_mig_pg_accounts_role",
+                    table: "accounts",
+                    columns: ["role"],
+                }),
+            ])
+            let p2 = spatter.pg.push(s2, sch)?
+            assert !p2.is_empty()
+            assert spatter.pg.plan_push(s2, sch)?.is_empty()
+
+            // Verify existing row survived & new default took effect
+            let fetched = MigPgAccountV2.select().order(MigPgAccountV2.cols().id.asc()).all()?
+            assert fetched.len() == 1
+            assert fetched[0].email == "ada@acme.com"
+            assert fetched[0].score == 42
+            assert fetched[0].role == .None
+
+            let linus = MigPgAccountV2.insert().values(.{ email: "linus@acme.com" }).returning_one()?
+            assert linus.score == 10
+
+            // 5. Destructive drop blocked by default, succeeds with allow_destructive: true
+            let s3 = spatter.Schema.new([MigPgAccountV3.schema()])
+            let blocked = try {
+                let _ = spatter.pg.push(s3, sch)?
+                false
+            } catch {
+                sql.Error.Usage => true,
+                e => fail e,
+            }
+            assert blocked
+
+            let _ = spatter.pg.push(s3, sch, spatter.PushOptions { allow_destructive: true })?
+            assert spatter.pg.plan_push(s3, sch)?.is_empty()
+            assert MigPgAccountV3.select().all()?.len() == 2
+
+            let _ = sql.exec("DROP SCHEMA IF EXISTS \"spatter_live_migrations\" CASCADE", [])?
+        }
+    }
+}
+

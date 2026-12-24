@@ -370,3 +370,157 @@ test "live SQLite: Table.{select,insert,update,delete}, .first(), fluent exprs, 
         assert LivePost.select().all()?.len() == 1
     }
 }
+
+@derive(spatter.sqlite.Table, Eq, Show)
+@spatter.sqlite.Table(name: "mig_accounts", strict: true)
+pub struct MigAccountV1 {
+    @spatter.sqlite.Table(pk: true, auto_increment: true)
+    pub id: i64,
+    @spatter.sqlite.Table(unique: true)
+    pub email: str,
+    pub bio: Option<str>,
+    @spatter.sqlite.Table(default_sql: "0")
+    pub score: i64,
+}
+
+@derive(spatter.sqlite.Table, Eq, Show)
+@spatter.sqlite.Table(name: "mig_accounts", strict: true)
+pub struct MigAccountV2 {
+    @spatter.sqlite.Table(pk: true, auto_increment: true)
+    pub id: i64,
+    @spatter.sqlite.Table(unique: true)
+    pub email: str,
+    pub bio: Option<str>,
+    // Changed default from 0 to 10 (triggers automatic SQLite 12-step table rebuild!)
+    @spatter.sqlite.Table(default_sql: "10")
+    pub score: i64,
+    // Newly added nullable column
+    pub role: Option<str>,
+}
+
+@derive(spatter.sqlite.Table, Eq, Show)
+@spatter.sqlite.Table(name: "mig_accounts", strict: true)
+pub struct MigAccountV3 {
+    @spatter.sqlite.Table(pk: true, auto_increment: true)
+    pub id: i64,
+    @spatter.sqlite.Table(unique: true)
+    pub email: str,
+    @spatter.sqlite.Table(default_sql: "10")
+    pub score: i64,
+}
+
+test "live SQLite: introspect, push, idempotency, 12-step rebuild preserving rows, and destructive guard" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.exec("PRAGMA foreign_keys = ON", [])?
+
+        let s1 = spatter.Schema.new([
+            MigAccountV1.schema()
+                .with_index(spatter.IndexDef {
+                    name: "idx_mig_accounts_score",
+                    table: "mig_accounts",
+                    columns: ["score"],
+                })
+                .with_index(spatter.IndexDef {
+                    name: "idx_mig_accounts_bio_present",
+                    table: "mig_accounts",
+                    columns: ["email"],
+                    where_sql: .Some("bio IS NOT NULL"),
+                }),
+        ])
+
+        // 1. Push v1 from empty database
+        let p1 = spatter.sqlite.push(s1)?
+        assert p1.statements.len() == 3
+
+        // 2. Idempotency: re-planning v1 produces zero ops
+        let idemp1 = spatter.sqlite.plan_push(s1)?
+        assert idemp1.is_empty()
+        assert idemp1.diff.is_empty()
+
+        // 3. Seed live rows before evolving schema
+        let ada = MigAccountV1.insert()
+            .values(.{ email: "ada@acme.com", bio: .Some("pioneer"), score: .Some(42) })
+            .returning_one()?
+        let grace = MigAccountV1.insert()
+            .values(.{ email: "grace@acme.com" })
+            .returning_one()?
+        assert ada.id == 1
+        assert grace.id == 2
+
+        // 4. Evolve to v2 (triggers automatic table rebuild + index swap)
+        let s2 = spatter.Schema.new([
+            MigAccountV2.schema().with_index(spatter.IndexDef {
+                name: "idx_mig_accounts_role",
+                table: "mig_accounts",
+                columns: ["role"],
+            }),
+        ])
+        let plan2 = spatter.sqlite.plan_push(s2)?
+        assert spatter.sqlite.diff_needs_rebuild(plan2.diff)
+        let _ = spatter.sqlite.push(s2)?
+
+        // Verify PRAGMA foreign_keys stayed ON after rebuild
+        let fk_after = sql.scalar<i64>("PRAGMA foreign_keys", [])?
+        assert fk_after == 1
+
+        // Verify existing rows survived the 12-step rebuild intact!
+        let c2 = MigAccountV2.cols()
+        let rows2 = MigAccountV2.select().order(c2.id.asc()).all()?
+        assert rows2.len() == 2
+        assert rows2[0] == MigAccountV2 {
+            id: 1,
+            email: "ada@acme.com",
+            bio: .Some("pioneer"),
+            score: 42,
+            role: .None,
+        }
+        assert rows2[1] == MigAccountV2 {
+            id: 2,
+            email: "grace@acme.com",
+            bio: .None,
+            score: 0,
+            role: .None,
+        }
+
+        // Verify new default (10) took effect on fresh inserts
+        let linus = MigAccountV2.insert().values(.{ email: "linus@acme.com" }).returning_one()?
+        assert linus.score == 10
+
+        // Idempotency after rebuild
+        assert spatter.sqlite.plan_push(s2)?.is_empty()
+
+        // 5. Evolve to v3 (drops bio and role) -> blocked by default, succeeds with allow_destructive: true
+        let s3 = spatter.Schema.new([MigAccountV3.schema()])
+        let blocked = try {
+            let _ = spatter.sqlite.push(s3)?
+            false
+        } catch {
+            sql.Error.Usage => true,
+            e => fail e,
+        }
+        assert blocked
+
+        let _ = spatter.sqlite.push(s3, spatter.PushOptions { allow_destructive: true })?
+        assert spatter.sqlite.plan_push(s3)?.is_empty()
+        let rows3 = MigAccountV3.select().all()?
+        assert rows3.len() == 3
+    }
+}
+
+test "live SQLite: diff_migration integrates directly with Blood sql.migrate and skips schema_migrations" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let s1 = spatter.Schema.new([MigAccountV1.schema()])
+        let s2 = spatter.Schema.new([MigAccountV2.schema()])
+
+        let m1 = spatter.sqlite.diff_migration(spatter.diff(spatter.Schema.empty(), s1), 1, "create_mig_accounts")?
+        let m2 = spatter.sqlite.diff_migration(spatter.diff(s1, s2), 2, "evolve_mig_accounts")?
+
+        let applied = sql.migrate([m1, m2])?
+        assert applied == 2
+
+        // introspect() automatically ignores Blood's `schema_migrations` table -> zero drift!
+        let drift = spatter.sqlite.plan_push(s2)?
+        assert drift.is_empty()
+    }
+}
+

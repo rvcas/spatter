@@ -32,6 +32,7 @@ For a struct `User` with dialect `D`, the derive macro generates:
 | `User.New` | Insert payload (`impl spatter.InsertRow`) passed to `.values(.{ ... })` |
 | `User.Patch` | Update patch (`impl spatter.PatchRow`) passed to `.set(.{ ... })` |
 | `User.pk()`, `User.table_name()`, `User.schema_name()`, `User.pk_column()`, `User.column_names()` | Schema metadata |
+| `User.schema()` | Declarative `spatter.SchemaTable` for [Migrations & Schema Push](/schema/migrations/) |
 | `User.create_table_sql()`, `User.drop_table_sql(opts)` | Dialect DDL (`DropOptions { if_exists, cascade }`) |
 | `impl spatter.TableMeta`, `impl sql.Row` | Row decoding and table reflection |
 

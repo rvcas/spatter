@@ -51,6 +51,77 @@ pub fn spatter.internal.derive_table_alias<D, T, N, P>(
     spatter.Table.from_parts<D, T, N, P>(schema, table, .Some(alias.clone()), columns)
 }
 
+/// Internal runtime helper referenced by `@derive(spatter.*.Table)` to construct a `ForeignKey`.
+pub fn spatter.internal.derive_fk(
+    ref_schema: Option<str>,
+    ref_table: str,
+    ref_column: str,
+    on_delete: Option<spatter.ForeignKeyAction>,
+    on_update: Option<spatter.ForeignKeyAction>,
+) -> spatter.ForeignKey from {} {
+    spatter.ForeignKey {
+        ref_schema: ref_schema.clone(),
+        ref_table: ref_table.clone(),
+        ref_column: ref_column.clone(),
+        on_delete,
+        on_update,
+    }
+}
+
+/// Internal runtime helper referenced by `@derive(spatter.*.Table)` to construct a `SchemaColumn`.
+/// Flag bits: 1=nullable, 2=primary_key, 4=unique, 8=generated_identity, 16=auto_increment, 32=unsigned.
+pub fn spatter.internal.derive_schema_col(
+    name: str,
+    sql_type: str,
+    flags: u64,
+    default_sql: Option<str>,
+    on_update_sql: Option<str>,
+    references: Option<spatter.ForeignKey>,
+    check_sql: Option<str>,
+) -> spatter.SchemaColumn from {} {
+    spatter.SchemaColumn {
+        name: name.clone(),
+        sql_type: sql_type.clone(),
+        nullable: (flags & 1u64) != 0u64,
+        primary_key: (flags & 2u64) != 0u64,
+        unique: (flags & 4u64) != 0u64,
+        default_sql: default_sql.clone(),
+        generated_identity: (flags & 8u64) != 0u64,
+        auto_increment: (flags & 16u64) != 0u64,
+        unsigned: (flags & 32u64) != 0u64,
+        on_update_sql: on_update_sql.clone(),
+        references: references.clone(),
+        check_sql: check_sql.clone(),
+    }
+}
+
+/// Internal runtime helper referenced by `@derive(spatter.*.Table)` to construct a `SchemaTable`.
+/// Flag bits: 1=strict, 2=without_rowid.
+pub fn spatter.internal.derive_schema_table(
+    schema: Option<str>,
+    name: str,
+    columns: [spatter.SchemaColumn],
+    engine: Option<str>,
+    charset: Option<str>,
+    collation: Option<str>,
+    flags: u64,
+) -> spatter.SchemaTable from {} {
+    let cols: Vec<spatter.SchemaColumn> = Vec.with_capacity<spatter.SchemaColumn>(columns.len())
+    for i in 0..columns.len() {
+        cols.push(columns[i].clone())
+    }
+    spatter.SchemaTable {
+        schema: schema.clone(),
+        name: name.clone(),
+        columns: cols,
+        engine: engine.clone(),
+        charset: charset.clone(),
+        collation: collation.clone(),
+        strict: (flags & 1u64) != 0u64,
+        without_rowid: (flags & 2u64) != 0u64,
+    }
+}
+
 /// Dialect-specific hooks supplied to `spatter.internal.emit_table_derive_plan`.
 pub struct spatter.internal.DialectDeriveSpec {
     pub dialect_path: str,
@@ -462,6 +533,10 @@ priv struct CoreUses {
     priv delete_fn: std.meta.Def,
     priv assignment: std.meta.Def,
     priv drop_options: std.meta.Def,
+    priv schema_table: std.meta.Def,
+    priv schema_column: std.meta.Def,
+    priv foreign_key: std.meta.Def,
+    priv foreign_key_action: std.meta.Def,
     priv spatter_table: std.meta.Def,
     priv field_enum: std.meta.Def,
     priv nullable_field_enum: std.meta.Def,
@@ -471,6 +546,9 @@ priv struct CoreUses {
     priv derive_col_alias: std.meta.Def,
     priv derive_table: std.meta.Def,
     priv derive_table_alias: std.meta.Def,
+    priv derive_fk: std.meta.Def,
+    priv derive_schema_col: std.meta.Def,
+    priv derive_schema_table: std.meta.Def,
     priv derive_drop_table_sql: std.meta.Def,
     priv assign_val: std.meta.Def,
     priv insert_req: std.meta.Def,
@@ -502,6 +580,10 @@ priv fn load_core_uses(
         delete_fn: std.meta.declared_use(s, "spatter.delete")?,
         assignment: std.meta.declared_use(s, "spatter.Assignment")?,
         drop_options: std.meta.declared_use(s, "spatter.DropOptions")?,
+        schema_table: std.meta.declared_use(s, "spatter.SchemaTable")?,
+        schema_column: std.meta.declared_use(s, "spatter.SchemaColumn")?,
+        foreign_key: std.meta.declared_use(s, "spatter.ForeignKey")?,
+        foreign_key_action: std.meta.declared_use(s, "spatter.ForeignKeyAction")?,
         spatter_table: std.meta.declared_use(s, "spatter.TableMeta")?,
         field_enum: std.meta.declared_use(s, "spatter.Field")?,
         nullable_field_enum: std.meta.declared_use(s, "spatter.NullableField")?,
@@ -511,6 +593,9 @@ priv fn load_core_uses(
         derive_col_alias: std.meta.declared_use(s, "spatter.internal.derive_col_alias")?,
         derive_table: std.meta.declared_use(s, "spatter.internal.derive_table")?,
         derive_table_alias: std.meta.declared_use(s, "spatter.internal.derive_table_alias")?,
+        derive_fk: std.meta.declared_use(s, "spatter.internal.derive_fk")?,
+        derive_schema_col: std.meta.declared_use(s, "spatter.internal.derive_schema_col")?,
+        derive_schema_table: std.meta.declared_use(s, "spatter.internal.derive_schema_table")?,
         derive_drop_table_sql: std.meta.declared_use(s, spec.drop_sql_path)?,
         assign_val: std.meta.declared_use(s, "spatter.internal.assign_val")?,
         insert_req: std.meta.declared_use(s, "spatter.internal.insert_req")?,
@@ -549,6 +634,93 @@ priv fn make_opt_str_expr(
             std.meta.ExprNode.EnumInit {
                 ty: opt_def,
                 type_args: [str_ty],
+                variant: "None",
+                fields: [],
+            },
+        ),
+    }
+}
+
+priv fn make_opt_fk_action_expr(
+    mut b: std.meta.Builder,
+    opt_def: std.meta.Def,
+    fk_act_def: std.meta.Def,
+    fk_act_ty: std.meta.Ty,
+    val: Option<spatter.ForeignKeyAction>,
+) -> std.meta.Expr {
+    match val {
+        .Some(act) => {
+            let variant = match act {
+                .NoAction => "NoAction",
+                .Restrict => "Restrict",
+                .Cascade => "Cascade",
+                .SetNull => "SetNull",
+                .SetDefault => "SetDefault",
+            }
+            let act_expr = std.meta.push_expr(
+                mut b,
+                std.meta.ExprNode.EnumInit {
+                    ty: fk_act_def,
+                    type_args: [],
+                    variant,
+                    fields: [],
+                },
+            )
+            std.meta.push_expr(
+                mut b,
+                std.meta.ExprNode.EnumInit {
+                    ty: opt_def,
+                    type_args: [fk_act_ty],
+                    variant: "Some",
+                    fields: [std.meta.FieldInit { name: "value", value: act_expr }],
+                },
+            )
+        },
+        .None => std.meta.push_expr(
+            mut b,
+            std.meta.ExprNode.EnumInit {
+                ty: opt_def,
+                type_args: [fk_act_ty],
+                variant: "None",
+                fields: [],
+            },
+        ),
+    }
+}
+
+priv fn make_opt_fk_expr(
+    mut b: std.meta.Builder,
+    u: CoreUses,
+    str_ty: std.meta.Ty,
+    fk_ty: std.meta.Ty,
+    fk_act_ty: std.meta.Ty,
+    val: Option<spatter.ForeignKey>,
+) -> std.meta.Expr {
+    match val {
+        .Some(fk) => {
+            let ref_sch = make_opt_str_expr(mut b, u.option, str_ty, fk.ref_schema)
+            let ref_tbl = fk.ref_table.clone()
+            let ref_col = fk.ref_column.clone()
+            let on_del = make_opt_fk_action_expr(mut b, u.option, u.foreign_key_action, fk_act_ty, fk.on_delete)
+            let on_upd = make_opt_fk_action_expr(mut b, u.option, u.foreign_key_action, fk_act_ty, fk.on_update)
+            let fk_call: std.meta.Expr = quote {
+                $(u.derive_fk)($ref_sch, $ref_tbl, $ref_col, $on_del, $on_upd)
+            }
+            std.meta.push_expr(
+                mut b,
+                std.meta.ExprNode.EnumInit {
+                    ty: u.option,
+                    type_args: [fk_ty],
+                    variant: "Some",
+                    fields: [std.meta.FieldInit { name: "value", value: fk_call }],
+                },
+            )
+        },
+        .None => std.meta.push_expr(
+            mut b,
+            std.meta.ExprNode.EnumInit {
+                ty: u.option,
+                type_args: [fk_ty],
                 variant: "None",
                 fields: [],
             },
@@ -603,8 +775,7 @@ priv fn meta_fn(
 pub fn spatter.internal.emit_table_derive_plan(
     s: std.meta.Schema,
     owner: str,
-    table_name: str,
-    schema_name: Option<str>,
+    schema_tbl: spatter.SchemaTable,
     ddl_sql: str,
     planned: Vec<spatter.internal.PlannedTableField>,
     pk_idx: u64,
@@ -613,8 +784,14 @@ pub fn spatter.internal.emit_table_derive_plan(
     let u = load_core_uses(s, spec)?
     let b = std.meta.builder(s)
 
+    let table_name = schema_tbl.name.clone()
+    let schema_name = schema_tbl.schema.clone()
+
     let str_ty = std.meta.push_ty(mut b, .Str)
     let drop_opts_ty = std.meta.push_ty(mut b, .Named { def: u.drop_options, args: [] })
+    let schema_table_ty = std.meta.push_ty(mut b, .Named { def: u.schema_table, args: [] })
+    let fk_ty = std.meta.push_ty(mut b, .Named { def: u.foreign_key, args: [] })
+    let fk_act_ty = std.meta.push_ty(mut b, .Named { def: u.foreign_key_action, args: [] })
     let dialect_ty = std.meta.push_ty(mut b, .Named { def: u.dialect, args: [] })
     let target_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
     let opt_str_ty = std.meta.push_ty(mut b, .Named { def: u.option, args: [str_ty] })
@@ -644,6 +821,9 @@ pub fn spatter.internal.emit_table_derive_plan(
     let p0 = std.meta.param(mut b, 0u32)
     let p1 = std.meta.param(mut b, 1u32)
     let schema_opt_expr = make_opt_str_expr(mut b, u.option, str_ty, schema_name)
+    let engine_opt_expr = make_opt_str_expr(mut b, u.option, str_ty, schema_tbl.engine)
+    let charset_opt_expr = make_opt_str_expr(mut b, u.option, str_ty, schema_tbl.charset)
+    let collation_opt_expr = make_opt_str_expr(mut b, u.option, str_ty, schema_tbl.collation)
 
     let cols_struct_fields: Vec<std.meta.StructField> = Vec.with_capacity<std.meta.StructField>(planned.len())
     let new_struct_fields: Vec<std.meta.StructField> = Vec.with_capacity<std.meta.StructField>(planned.len())
@@ -651,17 +831,19 @@ pub fn spatter.internal.emit_table_derive_plan(
     let cols_inits: Vec<std.meta.FieldInit> = Vec.with_capacity<std.meta.FieldInit>(planned.len())
     let alias_inits: Vec<std.meta.FieldInit> = Vec.with_capacity<std.meta.FieldInit>(planned.len())
     let col_name_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(planned.len())
+    let schema_col_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(planned.len())
     let val_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(planned.len())
     let insert_cell_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(planned.len())
     let patch_cell_exprs: Vec<std.meta.Expr> = Vec.with_capacity<std.meta.Expr>(planned.len())
     let decode_inits: Vec<std.meta.FieldInit> = Vec.with_capacity<std.meta.FieldInit>(planned.len())
 
-    let tname = table_name.clone()
+    let tname = table_name
 
     for i in 0..planned.len() {
         let pf = planned[i].clone()
         let f = pf.field
         let cname = pf.col_name
+        let sc = pf.schema_col
         let fcol_ty = std.meta.push_ty(mut b, .Named { def: u.column, args: [dialect_ty, f.ty] })
         cols_struct_fields.push(std.meta.StructField { name: f.name.clone(), ty: fcol_ty })
 
@@ -672,6 +854,31 @@ pub fn spatter.internal.emit_table_derive_plan(
         alias_inits.push(std.meta.FieldInit { name: f.name.clone(), value: alias_call })
 
         col_name_exprs.push(std.meta.str_lit(mut b, cname))
+
+        let sc_sql_type = sc.sql_type
+        let sc_flags_val: u64 = (if sc.nullable { 1u64 } else { 0u64 })
+            | (if sc.primary_key { 2u64 } else { 0u64 })
+            | (if sc.unique { 4u64 } else { 0u64 })
+            | (if sc.generated_identity { 8u64 } else { 0u64 })
+            | (if sc.auto_increment { 16u64 } else { 0u64 })
+            | (if sc.unsigned { 32u64 } else { 0u64 })
+        let sc_flags = std.meta.u64_lit(mut b, sc_flags_val)
+        let sc_default = make_opt_str_expr(mut b, u.option, str_ty, sc.default_sql)
+        let sc_on_upd = make_opt_str_expr(mut b, u.option, str_ty, sc.on_update_sql)
+        let sc_refs = make_opt_fk_expr(mut b, u, str_ty, fk_ty, fk_act_ty, sc.references)
+        let sc_check = make_opt_str_expr(mut b, u.option, str_ty, sc.check_sql)
+        let sc_call: std.meta.Expr = quote {
+            $(u.derive_schema_col)(
+                $cname,
+                $sc_sql_type,
+                $sc_flags,
+                $sc_default,
+                $sc_on_upd,
+                $sc_refs,
+                $sc_check,
+            )
+        }
+        schema_col_exprs.push(sc_call)
 
         let fval: std.meta.Expr = quote { $p0.$(f.name) }
         let assign_call: std.meta.Expr = quote { $(u.assign_val)::<$(dialect_ty), $(f.ty)>($cname, $fval) }
@@ -738,7 +945,22 @@ pub fn spatter.internal.emit_table_derive_plan(
         decode_inits.push(std.meta.FieldInit { name: f.name.clone(), value: decoded })
     }
 
+    let tbl_flags_val: u64 = (if schema_tbl.strict { 1u64 } else { 0u64 })
+        | (if schema_tbl.without_rowid { 2u64 } else { 0u64 })
+    let tbl_flags = std.meta.u64_lit(mut b, tbl_flags_val)
     let col_names_body: std.meta.Expr = quote { [..$col_name_exprs] }
+    let schema_cols_list: std.meta.Expr = quote { [..$schema_col_exprs] }
+    let schema_body: std.meta.Expr = quote {
+        $(u.derive_schema_table)(
+            $schema_opt_expr,
+            $tname,
+            $schema_cols_list,
+            $engine_opt_expr,
+            $charset_opt_expr,
+            $collation_opt_expr,
+            $tbl_flags,
+        )
+    }
     let cols_body: std.meta.Expr = quote { $cols_struct_def { ..$cols_inits } }
     let as_alias_body: std.meta.Expr = quote { $cols_struct_def { ..$alias_inits } }
     let table_body: std.meta.Expr = quote { $(u.derive_table)::<$(dialect_ty), $(target_ty), $(new_struct_ty), $(patch_struct_ty)>($schema_opt_expr, $tname, $col_names_body) }
@@ -779,6 +1001,7 @@ pub fn spatter.internal.emit_table_derive_plan(
     items.push(meta_fn(owner.concat(".schema_name"), [], opt_str_ty, schema_opt_expr))
     items.push(meta_fn(owner.concat(".pk_column"), [], str_ty, pkcol_body))
     items.push(meta_fn(owner.concat(".column_names"), [], vec_str_ty, col_names_body))
+    items.push(meta_fn(owner.concat(".schema"), [], schema_table_ty, schema_body))
     items.push(meta_fn(owner.concat(".create_table_sql"), [], str_ty, create_ddl_body))
     items.push(meta_fn(
         owner.concat(".drop_table_sql"),

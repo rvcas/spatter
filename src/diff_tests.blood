@@ -1,0 +1,305 @@
+/// Unit tests for `T.schema()`, `spatter.Schema`, `spatter.diff`, destructive guards,
+/// and PostgreSQL / MySQL / SQLite diff SQL and `sql.Migration` renderers.
+namespace spatter.diff_tests
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "users", schema: "app")
+pub struct DiffPgUser {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(unique: true, col_type: "varchar(255)")
+    pub email: str,
+    pub bio: Option<str>,
+    @spatter.pg.Table(default_sql: "0")
+    pub visits: i32,
+}
+
+@derive(spatter.mysql.Table, Eq, Show)
+@spatter.mysql.Table(name: "users", engine: "InnoDB", charset: "utf8mb4", collation: "utf8mb4_unicode_ci")
+pub struct DiffMysqlUser {
+    @spatter.mysql.Table(pk: true, auto_increment: true)
+    pub id: u64,
+    @spatter.mysql.Table(unique: true)
+    pub email: str,
+    pub bio: Option<str>,
+    @spatter.mysql.Table(default_sql: "0")
+    pub score: i32,
+}
+
+@derive(spatter.sqlite.Table, Eq, Show)
+@spatter.sqlite.Table(name: "users", strict: true)
+pub struct DiffSqliteUser {
+    @spatter.sqlite.Table(pk: true, auto_increment: true)
+    pub id: i64,
+    @spatter.sqlite.Table(unique: true)
+    pub email: str,
+    pub bio: Option<str>,
+    @spatter.sqlite.Table(default_sql: "0")
+    pub visits: i64,
+}
+
+test "T.schema() matches T.create_table_sql() across Postgres, MySQL, and SQLite" {
+    let pg_tbl = DiffPgUser.schema()
+    assert pg_tbl.schema == .Some("app")
+    assert pg_tbl.name == "users"
+    assert pg_tbl.columns.len() == 4
+    assert spatter.pg.create_table_sql(pg_tbl, true)? == DiffPgUser.create_table_sql()
+
+    let my_tbl = DiffMysqlUser.schema()
+    assert my_tbl.engine == .Some("InnoDB")
+    assert my_tbl.charset == .Some("utf8mb4")
+    assert my_tbl.collation == .Some("utf8mb4_unicode_ci")
+    assert my_tbl.columns[0].unsigned
+    assert my_tbl.columns[0].auto_increment
+    assert spatter.mysql.create_table_sql(my_tbl, true)? == DiffMysqlUser.create_table_sql()
+
+    let sq_tbl = DiffSqliteUser.schema()
+    assert sq_tbl.strict
+    assert !sq_tbl.without_rowid
+    assert sq_tbl.columns[0].auto_increment
+    assert spatter.sqlite.create_table_sql(sq_tbl, true)? == DiffSqliteUser.create_table_sql()
+}
+
+test "spatter.diff normalizes type aliases, PG casts, nextval, and public schema idempotently" {
+    let introspected_pg = spatter.Schema.new([
+        spatter.SchemaTable {
+            schema: .None,
+            name: "users",
+            columns: [
+                spatter.SchemaColumn {
+                    name: "id",
+                    sql_type: "bigint",
+                    primary_key: true,
+                    default_sql: .Some("nextval('public.users_id_seq'::regclass)"),
+                },
+                spatter.SchemaColumn {
+                    name: "email",
+                    sql_type: "character varying(255)",
+                    unique: true,
+                },
+                spatter.SchemaColumn {
+                    name: "status",
+                    sql_type: "text",
+                    default_sql: .Some("'active'::text"),
+                },
+                spatter.SchemaColumn {
+                    name: "meta",
+                    sql_type: "jsonb",
+                    default_sql: .Some("'{}'::jsonb"),
+                },
+            ],
+            indexes: [
+                spatter.IndexDef {
+                    name: "idx_users_status",
+                    table: "users",
+                    columns: ["status"],
+                    method: .None,
+                },
+            ],
+        },
+    ])
+
+    let desired_pg = spatter.Schema.new([
+        spatter.SchemaTable {
+            schema: .Some("public"),
+            name: "users",
+            columns: [
+                spatter.SchemaColumn {
+                    name: "id",
+                    sql_type: "BIGSERIAL",
+                    primary_key: true,
+                },
+                spatter.SchemaColumn {
+                    name: "email",
+                    sql_type: "varchar(255)",
+                    unique: true,
+                },
+                spatter.SchemaColumn {
+                    name: "status",
+                    sql_type: "TEXT",
+                    default_sql: .Some("'active'"),
+                },
+                spatter.SchemaColumn {
+                    name: "meta",
+                    sql_type: "jsonb",
+                    default_sql: .Some("'{}'::jsonb"),
+                },
+            ],
+            indexes: [
+                spatter.IndexDef {
+                    name: "idx_users_status",
+                    schema: .Some("public"),
+                    table: "users",
+                    columns: ["status"],
+                    method: .Some(.Btree),
+                },
+            ],
+        },
+    ])
+
+    let d = spatter.diff(introspected_pg, desired_pg)
+    assert d.is_empty()
+    assert !d.has_destructive()
+    assert d.summary().is_empty()
+}
+
+test "PostgreSQL diff_sql and diff_migration emit additive, alter, index, and guarded drop DDL" {
+    let v1 = spatter.Schema.new([
+        DiffPgUser.schema().with_index(spatter.IndexDef {
+            name: "idx_users_visits",
+            table: "users",
+            columns: ["visits"],
+        }),
+    ])
+
+    // Empty -> v1
+    let init_diff = spatter.diff(spatter.Schema.empty(), v1)
+    assert !init_diff.is_empty()
+    assert !init_diff.has_destructive()
+    let init_stmts = spatter.pg.diff_sql(init_diff)?
+    assert init_stmts.len() == 2
+    assert init_stmts[0] == DiffPgUser.create_table_sql()
+    assert init_stmts[1] == "CREATE INDEX IF NOT EXISTS \"idx_users_visits\" ON \"app\".\"users\" (\"visits\")"
+
+    let mig = spatter.pg.diff_migration(init_diff, 1, "init_users")?
+    assert mig.version == 1
+    assert mig.name == "init_users"
+    assert mig.up == init_stmts[0].concat(";\n").concat(init_stmts[1]).concat(";")
+
+    // v1 -> v2: add column, widen visits i32->BIGINT, change default, make bio NOT NULL, swap index
+    let v2_tbl = spatter.SchemaTable {
+        schema: .Some("app"),
+        name: "users",
+        columns: [
+            spatter.SchemaColumn { name: "id", sql_type: "BIGSERIAL", primary_key: true },
+            spatter.SchemaColumn { name: "email", sql_type: "varchar(255)", unique: true },
+            spatter.SchemaColumn { name: "bio", sql_type: "TEXT", nullable: false, default_sql: .Some("''") },
+            spatter.SchemaColumn { name: "visits", sql_type: "BIGINT", default_sql: .Some("1") },
+            spatter.SchemaColumn { name: "role", sql_type: "TEXT", default_sql: .Some("'member'") },
+        ],
+        indexes: [
+            spatter.IndexDef {
+                name: "idx_users_role",
+                schema: .Some("app"),
+                table: "users",
+                columns: ["role"],
+            },
+        ],
+    }
+    let evolve_diff = spatter.diff(v1, spatter.Schema.new([v2_tbl]))
+    assert !evolve_diff.has_destructive()
+    let stmts = spatter.pg.diff_sql(evolve_diff)?
+    assert stmts[0] == "DROP INDEX IF EXISTS \"app\".\"idx_users_visits\""
+    assert stmts[1] == "ALTER TABLE \"app\".\"users\" ALTER COLUMN \"bio\" SET NOT NULL"
+    assert stmts[2] == "ALTER TABLE \"app\".\"users\" ALTER COLUMN \"bio\" SET DEFAULT ''"
+    assert stmts[3] == "ALTER TABLE \"app\".\"users\" ALTER COLUMN \"visits\" TYPE BIGINT"
+    assert stmts[4] == "ALTER TABLE \"app\".\"users\" ALTER COLUMN \"visits\" SET DEFAULT 1"
+    assert stmts[5] == "ALTER TABLE \"app\".\"users\" ADD COLUMN \"role\" TEXT NOT NULL DEFAULT 'member'"
+    assert stmts[6] == "CREATE INDEX IF NOT EXISTS \"idx_users_role\" ON \"app\".\"users\" (\"role\")"
+
+    // Destructive drop is blocked unless allow_destructive: true
+    let drop_diff = spatter.diff(v1, spatter.Schema.empty())
+    assert drop_diff.has_destructive()
+    let blocked = try {
+        let _ = spatter.pg.diff_sql(drop_diff)?
+        false
+    } catch {
+        sql.Error.Usage => true,
+        e => fail e,
+    }
+    assert blocked
+
+    let allowed = spatter.pg.diff_sql(drop_diff, spatter.DiffOptions { allow_destructive: true })?
+    assert allowed.len() == 1
+    assert allowed[0] == "DROP TABLE IF EXISTS \"app\".\"users\""
+}
+
+test "MySQL diff_sql coalesces multiple column changes into one MODIFY COLUMN" {
+    let from = spatter.Schema.new([DiffMysqlUser.schema()])
+    let to_tbl = spatter.SchemaTable {
+        schema: .None,
+        name: "users",
+        columns: [
+            spatter.SchemaColumn { name: "id", sql_type: "BIGINT", primary_key: true, auto_increment: true, unsigned: true },
+            spatter.SchemaColumn { name: "email", sql_type: "VARCHAR(320)", unique: true },
+            spatter.SchemaColumn { name: "bio", sql_type: "VARCHAR(500)", nullable: false, default_sql: .Some("''") },
+            spatter.SchemaColumn { name: "score", sql_type: "BIGINT", unsigned: true, default_sql: .Some("10") },
+        ],
+        engine: .Some("InnoDB"),
+        charset: .Some("utf8mb4"),
+        collation: .Some("utf8mb4_unicode_ci"),
+    }
+    let d = spatter.diff(from, spatter.Schema.new([to_tbl]))
+    assert !d.has_destructive()
+    let stmts = spatter.mysql.diff_sql(d)?
+    // email (type), bio (type+nullability+default coalesced to 1), score (type+unsigned+default coalesced to 1)
+    assert stmts.len() == 3
+    assert stmts[0] == "ALTER TABLE `users` MODIFY COLUMN `email` VARCHAR(320) NOT NULL UNIQUE"
+    assert stmts[1] == "ALTER TABLE `users` MODIFY COLUMN `bio` VARCHAR(500) NOT NULL DEFAULT ''"
+    assert stmts[2] == "ALTER TABLE `users` MODIFY COLUMN `score` BIGINT UNSIGNED NOT NULL DEFAULT 10"
+}
+
+test "SQLite diff_sql uses native ALTER TABLE for simple changes and 12-step rebuild for column alters" {
+    let v1 = spatter.Schema.new([
+        DiffSqliteUser.schema().with_index(spatter.IndexDef {
+            name: "idx_users_visits",
+            table: "users",
+            columns: ["visits"],
+        }),
+    ])
+
+    // Simple additive nullable column -> native ALTER TABLE ADD COLUMN (no rebuild!)
+    let v1_plus = DiffSqliteUser.schema().with_index(spatter.IndexDef {
+        name: "idx_users_visits",
+        table: "users",
+        columns: ["visits"],
+    })
+    v1_plus.columns.push(spatter.SchemaColumn { name: "nickname", sql_type: "TEXT", nullable: true })
+    let simple_diff = spatter.diff(v1, spatter.Schema.new([v1_plus]))
+    assert !spatter.sqlite.diff_needs_rebuild(simple_diff)
+    let simple_stmts = spatter.sqlite.diff_sql(simple_diff)?
+    assert simple_stmts.len() == 1
+    assert simple_stmts[0] == "ALTER TABLE \"users\" ADD COLUMN \"nickname\" TEXT"
+
+    // Altering column nullability/default triggers automatic SQLite table rebuild
+    let v2_tbl = spatter.SchemaTable {
+        schema: .None,
+        name: "users",
+        columns: [
+            spatter.SchemaColumn { name: "id", sql_type: "INTEGER", primary_key: true, auto_increment: true },
+            spatter.SchemaColumn { name: "email", sql_type: "TEXT", unique: true },
+            spatter.SchemaColumn { name: "bio", sql_type: "TEXT", nullable: false, default_sql: .Some("''") },
+            spatter.SchemaColumn { name: "visits", sql_type: "INTEGER", default_sql: .Some("1") },
+        ],
+        indexes: [
+            spatter.IndexDef {
+                name: "idx_users_visits",
+                table: "users",
+                columns: ["visits"],
+            },
+        ],
+        strict: true,
+    }
+    let rebuild_diff = spatter.diff(v1, spatter.Schema.new([v2_tbl]))
+    assert spatter.sqlite.diff_needs_rebuild(rebuild_diff)
+
+    // Refused when allow_table_rebuild: false
+    let refused = try {
+        let _ = spatter.sqlite.diff_sql(rebuild_diff, spatter.DiffOptions { allow_table_rebuild: false })?
+        false
+    } catch {
+        sql.Error.Usage => true,
+        e => fail e,
+    }
+    assert refused
+
+    // Emits CREATE temp -> INSERT SELECT shared cols -> DROP original -> RENAME -> recreate index
+    let stmts = spatter.sqlite.diff_sql(rebuild_diff)?
+    assert stmts.len() == 5
+    assert stmts[0].starts_with("CREATE TABLE \"__spatter_rebuild_users\" (")
+    assert stmts[0].ends_with(" STRICT")
+    assert stmts[1] == "INSERT INTO \"__spatter_rebuild_users\" (\"id\", \"email\", \"bio\", \"visits\") SELECT \"id\", \"email\", \"bio\", \"visits\" FROM \"users\""
+    assert stmts[2] == "DROP TABLE \"users\""
+    assert stmts[3] == "ALTER TABLE \"__spatter_rebuild_users\" RENAME TO \"users\""
+    assert stmts[4] == "CREATE INDEX IF NOT EXISTS \"idx_users_visits\" ON \"users\" (\"visits\")"
+}

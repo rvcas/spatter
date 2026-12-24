@@ -1,0 +1,339 @@
+/// Live SQLite schema introspection (`introspect`) and push workflow (`plan_push`, `push`).
+///
+/// Reads live SQLite metadata from `sqlite_master` and SQLite's table-valued PRAGMA
+/// functions (`pragma_table_info`, `pragma_index_list`, `pragma_index_info`,
+/// `pragma_foreign_key_list`), skipping SQLite internal tables (`sqlite_%`) and Blood's
+/// `schema_migrations` table.
+namespace spatter.sqlite
+
+@derive(sql.Row)
+priv struct SqliteMasterRow {
+    pub name: str,
+    pub create_sql: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct SqliteColRow {
+    pub name: str,
+    @sql.Row(column: "type")
+    pub col_type: str,
+    @sql.Row(column: "notnull")
+    pub not_null: i64,
+    pub dflt_value: Option<str>,
+    pub pk: i64,
+}
+
+@derive(sql.Row)
+priv struct SqliteIndexListRow {
+    pub name: str,
+    @sql.Row(column: "unique")
+    pub is_unique: i64,
+    pub origin: str,
+    pub partial: i64,
+}
+
+@derive(sql.Row)
+priv struct SqliteIndexColRow {
+    pub name: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct SqliteFkRow {
+    @sql.Row(column: "table")
+    pub ref_table: str,
+    @sql.Row(column: "from")
+    pub from_col: str,
+    @sql.Row(column: "to")
+    pub to_col: Option<str>,
+    pub on_update: str,
+    pub on_delete: str,
+}
+
+priv fn contains_ascii_ci(haystack: str, needle: str) -> bool from {} {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.is_empty() { return true }
+    if nb.len() > hb.len() { return false }
+    let limit = hb.len() - nb.len() + 1
+    for i in 0..limit {
+        let matched = for j in 0..nb.len() {
+            let a = hb[i + j]
+            let b = nb[j]
+            let al = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+            let bl = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if al != bl { break false }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn table_suffix_after_parens(create_sql: Option<str>) -> str from {} {
+    let .Some(s) = create_sql else { return "" }
+    let bs: [u8] = s
+    let last_close: Option<u64> = .None
+    for i in 0..bs.len() {
+        if bs[i] == ')' {
+            last_close = .Some(i)
+        }
+    }
+    match last_close {
+        .Some(pos) => if pos + 1 < s.len() { s[pos + 1..s.len()].clone() } else { "" },
+        .None => "",
+    }
+}
+
+priv fn extract_sqlite_index_where(create_sql: Option<str>) -> Option<str> from {} {
+    let .Some(s) = create_sql else { return .None }
+    let bs: [u8] = s
+    let depth: i64 = 0
+    let in_single = false
+    let in_double = false
+    let after_cols: Option<u64> = .None
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == '\'' && !in_double {
+            in_single = !in_single
+        } else if b == '"' && !in_single {
+            in_double = !in_double
+        } else if !in_single && !in_double {
+            if b == '(' {
+                depth += 1
+            } else if b == ')' {
+                depth -= 1
+                if depth == 0 {
+                    after_cols = .Some(i + 1)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(pos) = after_cols else { return .None }
+    if pos >= s.len() { return .None }
+    let tail = s[pos..s.len()].trim()
+    if tail.len() >= 6 && tail[0..5].eq_ignore_ascii_case("WHERE") {
+        let rest = tail[5..tail.len()].trim()
+        if !rest.is_empty() {
+            return .Some(rest.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_optional_fk_action(raw: str) -> Option<spatter.ForeignKeyAction> from {} {
+    let trimmed = raw.trim()
+    if trimmed.eq_ignore_ascii_case("CASCADE") { return .Some(.Cascade) }
+    if trimmed.eq_ignore_ascii_case("RESTRICT") { return .Some(.Restrict) }
+    if trimmed.eq_ignore_ascii_case("SET NULL") { return .Some(.SetNull) }
+    if trimmed.eq_ignore_ascii_case("SET DEFAULT") { return .Some(.SetDefault) }
+    .None
+}
+
+/// Introspect the live SQLite database into a `spatter.Schema`.
+///
+/// Skips SQLite internal tables (`sqlite_%`) and Blood's `schema_migrations` table.
+/// Fails with `sql.Error.Usage` if the active `sql.Db` is not SQLite.
+pub fn introspect() -> spatter.Schema needs { sql.Db } fails { sql.Error } {
+    if !(sql.Db.dialect() is .Sqlite) {
+        fail sql.Error.Usage
+    }
+    let tbl_rows = sql.query_as<SqliteMasterRow>(
+        "SELECT name, sql AS create_sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'schema_migrations' ORDER BY rowid ASC",
+        [],
+    )?
+    let tables: Vec<spatter.SchemaTable> = Vec.with_capacity<spatter.SchemaTable>(tbl_rows.len())
+
+    for ti in 0..tbl_rows.len() {
+        let tbl_name = tbl_rows[ti].name.clone()
+        let tbl_quoted = spatter.quote_double(tbl_name)
+        let tbl_sql = tbl_rows[ti].create_sql.clone()
+        let suffix = table_suffix_after_parens(tbl_sql)
+        let is_strict = contains_ascii_ci(suffix, "STRICT")
+        let is_without_rowid = contains_ascii_ci(suffix, "WITHOUT ROWID")
+        let has_autoinc_kw = match tbl_sql {
+            .Some(ref_sql) => contains_ascii_ci(ref_sql, "AUTOINCREMENT"),
+            .None => false,
+        }
+
+        let col_rows = sql.query_as<SqliteColRow>(
+            "PRAGMA table_info(".concat(tbl_quoted).concat(")"),
+            [],
+        )?
+        let fk_rows = sql.query_as<SqliteFkRow>(
+            "PRAGMA foreign_key_list(".concat(tbl_quoted).concat(")"),
+            [],
+        )?
+        let idx_list = sql.query_as<SqliteIndexListRow>(
+            "PRAGMA index_list(".concat(tbl_quoted).concat(")"),
+            [],
+        )?
+
+        let pk_count: u64 = 0
+        for ci in 0..col_rows.len() {
+            if col_rows[ci].pk > 0 { pk_count += 1 }
+        }
+
+        let single_unique_cols: Vec<str> = []
+        let indexes: Vec<spatter.IndexDef> = []
+
+        for ii in 0..idx_list.len() {
+            let idx_row = idx_list[ii]
+            let idx_cols_raw = sql.query_as<SqliteIndexColRow>(
+                "PRAGMA index_info(".concat(spatter.quote_double(idx_row.name)).concat(")"),
+                [],
+            )?
+            let idx_cols: Vec<str> = Vec.with_capacity<str>(idx_cols_raw.len())
+            for k in 0..idx_cols_raw.len() {
+                if idx_cols_raw[k].name is .Some(cn) {
+                    idx_cols.push(cn.clone())
+                }
+            }
+            if idx_row.origin == "u" {
+                if idx_cols.len() == 1 {
+                    single_unique_cols.push(idx_cols[0].clone())
+                }
+                continue
+            }
+            if idx_row.origin != "c" || idx_cols.is_empty() {
+                continue
+            }
+            let where_sql: Option<str> = if idx_row.partial != 0 {
+                let idx_ddl = sql.scalar_opt<str>(
+                    "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    [sql.Val.Text(idx_row.name.clone())],
+                )?
+                extract_sqlite_index_where(idx_ddl)
+            } else {
+                .None
+            }
+            indexes.push(spatter.IndexDef {
+                name: idx_row.name.clone(),
+                schema: .None,
+                table: tbl_name.clone(),
+                columns: idx_cols,
+                unique: idx_row.is_unique != 0,
+                method: .None,
+                where_sql,
+            })
+        }
+
+        let cols: Vec<spatter.SchemaColumn> = Vec.with_capacity<spatter.SchemaColumn>(col_rows.len())
+        let composite_pk: Vec<str> = []
+
+        for ci in 0..col_rows.len() {
+            let cr = col_rows[ci]
+            let is_single_pk = cr.pk > 0 && pk_count == 1
+            if cr.pk > 0 && pk_count > 1 {
+                composite_pk.push(cr.name.clone())
+            }
+            let is_unique = for ui in 0..single_unique_cols.len() {
+                if single_unique_cols[ui].eq_ignore_ascii_case(cr.name) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let fk: Option<spatter.ForeignKey> = for fi in 0..fk_rows.len() {
+                if fk_rows[fi].from_col.eq_ignore_ascii_case(cr.name) {
+                    let ref_col = match fk_rows[fi].to_col {
+                        .Some(tc) => tc.clone(),
+                        .None => "id",
+                    }
+                    break .Some(spatter.ForeignKey {
+                        ref_schema: .None,
+                        ref_table: fk_rows[fi].ref_table.clone(),
+                        ref_column: ref_col,
+                        on_delete: parse_optional_fk_action(fk_rows[fi].on_delete),
+                        on_update: parse_optional_fk_action(fk_rows[fi].on_update),
+                    })
+                }
+            } else {
+                .None
+            }
+            let is_autoinc = is_single_pk && has_autoinc_kw && cr.col_type.eq_ignore_ascii_case("INTEGER")
+            let col_type = if cr.col_type.trim().is_empty() { "TEXT" } else { cr.col_type.clone() }
+            cols.push(spatter.SchemaColumn {
+                name: cr.name.clone(),
+                sql_type: col_type,
+                nullable: cr.not_null == 0 && !is_single_pk,
+                primary_key: is_single_pk,
+                unique: is_unique,
+                default_sql: cr.dflt_value.clone(),
+                generated_identity: false,
+                auto_increment: is_autoinc,
+                unsigned: false,
+                on_update_sql: .None,
+                references: fk,
+                check_sql: .None,
+            })
+        }
+
+        tables.push(spatter.SchemaTable {
+            schema: .None,
+            name: tbl_name,
+            columns: cols,
+            primary_key_cols: composite_pk,
+            unique_constraints: [],
+            check_constraints: [],
+            indexes,
+            engine: .None,
+            charset: .None,
+            collation: .None,
+            strict: is_strict,
+            without_rowid: is_without_rowid,
+        })
+    }
+
+    spatter.Schema { tables }
+}
+
+/// Introspect the live SQLite database, diff it against `desired`, and render SQL without applying it.
+pub fn plan_push(
+    desired: spatter.Schema,
+    opts: spatter.PushOptions = spatter.PushOptions {},
+) -> spatter.PushPlan needs { sql.Db } fails { sql.Error } {
+    let current = introspect()?
+    let diff = spatter.diff(current, desired)
+    let statements = diff_sql(diff, opts.to_diff_options())?
+    spatter.PushPlan { diff, statements }
+}
+
+/// Introspect the live SQLite database, diff against `desired`, and apply the planned DDL atomically.
+///
+/// When a table rebuild is required, temporarily disables `PRAGMA foreign_keys` outside the
+/// transaction (as required by SQLite's 12-step table-alteration procedure) and restores it
+/// automatically on exit.
+pub fn push(
+    desired: spatter.Schema,
+    opts: spatter.PushOptions = spatter.PushOptions {},
+) -> spatter.PushPlan needs { sql.Db } fails { sql.Error } {
+    let plan = plan_push(desired, opts)?
+    if plan.is_empty() {
+        return plan
+    }
+    let needs_rebuild = diff_needs_rebuild(plan.diff)
+    let toggled_fk = false
+    if needs_rebuild {
+        let fk_state = sql.scalar_opt<i64>("PRAGMA foreign_keys", [])?
+        if fk_state is .Some(v) && v != 0 {
+            let _ = sql.exec("PRAGMA foreign_keys = OFF", [])?
+            toggled_fk = true
+        }
+    }
+    defer {
+        if toggled_fk {
+            let _ = (try sql.exec("PRAGMA foreign_keys = ON", [])).ok()
+        }
+    }
+
+    let stmts = plan.statements.clone()
+    sql.tx_write(|mut t: sql.Tx| -> () {
+        for i in 0..stmts.len() {
+            let _ = t.exec(sql.frag(stmts[i]))?
+        }
+    })?
+
+    plan
+}

@@ -1,0 +1,167 @@
+/// PostgreSQL SQL diff renderer and migration generator.
+///
+/// Turns a dialect-agnostic `spatter.SchemaDiff` into PostgreSQL DDL statements
+/// (`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE ... ADD/DROP/ALTER COLUMN`,
+/// `CREATE INDEX`, `DROP INDEX`) with opt-in destructive guarding.
+namespace spatter.pg
+
+priv fn push_pg_col_def(mut out: str, c: spatter.SchemaColumn) from {} fails { sql.Error } {
+    spatter.validate_ident(c.name)?
+    out.push(spatter.quote_double(c.name))
+    out.push(" ")
+    out.push(c.sql_type)
+    if c.generated_identity {
+        out.push(" GENERATED ALWAYS AS IDENTITY")
+    }
+    if c.primary_key {
+        out.push(" PRIMARY KEY")
+    }
+    if !c.nullable && !c.primary_key {
+        out.push(" NOT NULL")
+    }
+    if c.unique {
+        out.push(" UNIQUE")
+    }
+    if c.default_sql is .Some(def) {
+        out.push(" DEFAULT ")
+        out.push(def)
+    }
+    if c.references is .Some(fk) {
+        out.push(" REFERENCES ")
+        if fk.ref_schema is .Some(sch) {
+            spatter.validate_ident(sch)?
+            out.push(spatter.quote_double(sch))
+            out.push(".")
+        }
+        spatter.validate_ident(fk.ref_table)?
+        out.push(spatter.quote_double(fk.ref_table))
+        out.push(" (")
+        spatter.validate_ident(fk.ref_column)?
+        out.push(spatter.quote_double(fk.ref_column))
+        out.push(")")
+        if fk.on_delete is .Some(act) {
+            out.push(" ON DELETE ")
+            out.push(act.to_sql())
+        }
+        if fk.on_update is .Some(act) {
+            out.push(" ON UPDATE ")
+            out.push(act.to_sql())
+        }
+    }
+    if c.check_sql is .Some(chk) {
+        out.push(" CHECK (")
+        out.push(chk)
+        out.push(")")
+    }
+}
+
+priv fn pg_qualified_name(schema: Option<str>, table: str) -> str from {} fails { sql.Error } {
+    let out = std.text.with_capacity(48)
+    if schema is .Some(sch) {
+        spatter.validate_ident(sch)?
+        out.push(spatter.quote_double(sch))
+        out.push(".")
+    }
+    spatter.validate_ident(table)?
+    out.push(spatter.quote_double(table))
+    out
+}
+
+/// Render a `spatter.SchemaDiff` into PostgreSQL DDL statements.
+///
+/// Fails with `sql.Error.Usage` if `diff` contains `DropTable` or `DropColumn` and
+/// `opts.allow_destructive` is `false`.
+pub fn diff_sql(
+    diff: spatter.SchemaDiff,
+    opts: spatter.DiffOptions = spatter.DiffOptions {},
+) -> Vec<str> from {} fails { sql.Error } {
+    if !opts.allow_destructive && diff.has_destructive() {
+        fail sql.Error.Usage
+    }
+    let stmts: Vec<str> = Vec.with_capacity<str>(diff.ops.len())
+    for i in 0..diff.ops.len() {
+        match diff.ops[i] {
+            .CreateTable { table } => {
+                stmts.push(create_table_sql(table, true)?)
+            },
+            .DropTable { schema, name } => {
+                stmts.push(drop_table_sql(schema, name, spatter.DropOptions { if_exists: true, cascade: false })?)
+            },
+            .AddColumn { schema, table, column } => {
+                let qtbl = pg_qualified_name(schema, table)?
+                let out = std.text.with_capacity(96)
+                out.push("ALTER TABLE ")
+                out.push(qtbl)
+                out.push(" ADD COLUMN ")
+                push_pg_col_def(mut out, column)?
+                stmts.push(move out)
+            },
+            .DropColumn { schema, table, column } => {
+                let qtbl = pg_qualified_name(schema, table)?
+                spatter.validate_ident(column)?
+                let out = "ALTER TABLE "
+                    .concat(qtbl)
+                    .concat(" DROP COLUMN ")
+                    .concat(spatter.quote_double(column))
+                stmts.push(move out)
+            },
+            .AlterColumnType { schema, table, column, to_type, .. } => {
+                let qtbl = pg_qualified_name(schema, table)?
+                spatter.validate_ident(column)?
+                let out = "ALTER TABLE "
+                    .concat(qtbl)
+                    .concat(" ALTER COLUMN ")
+                    .concat(spatter.quote_double(column))
+                    .concat(" TYPE ")
+                    .concat(to_type)
+                stmts.push(move out)
+            },
+            .AlterColumnNullability { schema, table, column, nullable, .. } => {
+                let qtbl = pg_qualified_name(schema, table)?
+                spatter.validate_ident(column)?
+                let action = if nullable { " DROP NOT NULL" } else { " SET NOT NULL" }
+                let out = "ALTER TABLE "
+                    .concat(qtbl)
+                    .concat(" ALTER COLUMN ")
+                    .concat(spatter.quote_double(column))
+                    .concat(action)
+                stmts.push(move out)
+            },
+            .AlterColumnDefault { schema, table, column, to_default, .. } => {
+                let qtbl = pg_qualified_name(schema, table)?
+                spatter.validate_ident(column)?
+                let out = std.text.with_capacity(96)
+                out.push("ALTER TABLE ")
+                out.push(qtbl)
+                out.push(" ALTER COLUMN ")
+                out.push(spatter.quote_double(column))
+                match to_default {
+                    .Some(def) => {
+                        out.push(" SET DEFAULT ")
+                        out.push(def)
+                    },
+                    .None => out.push(" DROP DEFAULT"),
+                }
+                stmts.push(move out)
+            },
+            .CreateIndex { index } => {
+                stmts.push(create_index_sql(index, true)?)
+            },
+            .DropIndex { schema, name, .. } => {
+                stmts.push(drop_index_sql(schema, name, spatter.DropOptions { if_exists: true, cascade: false })?)
+            },
+        }
+    }
+    stmts
+}
+
+/// Render a `spatter.SchemaDiff` into a Blood `sql.Migration` for PostgreSQL.
+pub fn diff_migration(
+    diff: spatter.SchemaDiff,
+    version: i64,
+    name: str,
+    opts: spatter.DiffOptions = spatter.DiffOptions {},
+) -> sql.Migration from {} fails { sql.Error } {
+    let stmts = diff_sql(diff, opts)?
+    spatter.statements_to_migration(version, name, stmts.view_of())?
+}

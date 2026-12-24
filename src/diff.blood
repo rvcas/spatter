@@ -1,0 +1,621 @@
+/// Dialect-agnostic schema diffing engine and migration planning types.
+///
+/// Compares two `Schema` snapshots (`from` and `to`) into a deterministic `SchemaDiff`
+/// containing typed `SchemaOp` values, human-readable summaries, destructive-change detection,
+/// and `sql.Migration` packaging. Dialect-specific SQL rendering lives in `spatter.pg`,
+/// `spatter.mysql`, and `spatter.sqlite`.
+namespace spatter
+
+/// Atomic schema change operation produced by `spatter.diff`.
+@derive(Eq, Show)
+pub enum SchemaOp {
+    CreateTable { table: SchemaTable },
+    DropTable { schema: Option<str>, name: str },
+    AddColumn { schema: Option<str>, table: str, column: SchemaColumn },
+    DropColumn { schema: Option<str>, table: str, column: str },
+    AlterColumnType {
+        schema: Option<str>,
+        table: str,
+        column: str,
+        from_type: str,
+        to_type: str,
+        desired: SchemaColumn,
+    },
+    AlterColumnNullability {
+        schema: Option<str>,
+        table: str,
+        column: str,
+        nullable: bool,
+        desired: SchemaColumn,
+    },
+    AlterColumnDefault {
+        schema: Option<str>,
+        table: str,
+        column: str,
+        from_default: Option<str>,
+        to_default: Option<str>,
+        desired: SchemaColumn,
+    },
+    CreateIndex { index: IndexDef },
+    DropIndex { schema: Option<str>, table: str, name: str },
+}
+
+/// Options controlling dialect SQL emission for a `SchemaDiff`.
+@derive(Copy, Eq, Show)
+pub struct DiffOptions {
+    /// Permit destructive `DROP TABLE` and `DROP COLUMN` operations (default: `false`).
+    pub allow_destructive: bool = false,
+    /// Permit SQLite table rebuilds when column type/nullability/default changes (default: `true`).
+    pub allow_table_rebuild: bool = true,
+}
+
+/// Options controlling live `plan_push` / `push` execution.
+@derive(Copy, Eq, Show)
+pub struct PushOptions {
+    /// Permit destructive `DROP TABLE` and `DROP COLUMN` operations (default: `false`).
+    pub allow_destructive: bool = false,
+    /// Permit SQLite table rebuilds when column type/nullability/default changes (default: `true`).
+    pub allow_table_rebuild: bool = true,
+}
+
+/// Convert `PushOptions` into equivalent `DiffOptions`.
+pub fn PushOptions.to_diff_options(opts: PushOptions) -> DiffOptions from {} {
+    DiffOptions {
+        allow_destructive: opts.allow_destructive,
+        allow_table_rebuild: opts.allow_table_rebuild,
+    }
+}
+
+/// Result of diffing a `from` schema against a `to` schema.
+@derive(Eq, Show)
+pub struct SchemaDiff {
+    pub ops: Vec<SchemaOp> = [],
+    pub from_tables: Vec<SchemaTable> = [],
+    pub target_tables: Vec<SchemaTable> = [],
+}
+
+/// Planned live push combining the structured `SchemaDiff` and rendered dialect SQL statements.
+@derive(Eq, Show)
+pub struct PushPlan {
+    pub diff: SchemaDiff,
+    pub statements: Vec<str>,
+}
+
+/// Return `true` when the push plan has no SQL statements to execute.
+pub fn PushPlan.is_empty(plan: PushPlan) -> bool from {} {
+    plan.statements.is_empty()
+}
+
+/// Return `true` when the schema diff contains no operations.
+pub fn SchemaDiff.is_empty(diff: SchemaDiff) -> bool from {} {
+    diff.ops.is_empty()
+}
+
+/// Return `true` when any operation in `diff` drops a table or drops a column.
+pub fn SchemaDiff.has_destructive(diff: SchemaDiff) -> bool from {} {
+    for i in 0..diff.ops.len() {
+        match diff.ops[i] {
+            .DropTable { .. } | .DropColumn { .. } => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Look up a table in `diff.target_tables` by optional schema and table name.
+pub fn SchemaDiff.find_target_table(
+    diff: SchemaDiff,
+    schema: Option<str>,
+    name: str,
+) -> Option<SchemaTable> from {} {
+    find_table_in_list(diff.target_tables, schema, name)
+}
+
+/// Look up a table in `diff.from_tables` by optional schema and table name.
+pub fn SchemaDiff.find_from_table(
+    diff: SchemaDiff,
+    schema: Option<str>,
+    name: str,
+) -> Option<SchemaTable> from {} {
+    find_table_in_list(diff.from_tables, schema, name)
+}
+
+priv fn format_qualified(schema: Option<str>, name: str) -> str from {} {
+    match schema {
+        .Some(sch) => sch.concat(".").concat(name),
+        .None => name.clone(),
+    }
+}
+
+/// Return a human-readable line-by-line summary of every operation in `diff`.
+pub fn SchemaDiff.summary(diff: SchemaDiff) -> Vec<str> from {} {
+    let lines: Vec<str> = Vec.with_capacity<str>(diff.ops.len())
+    for i in 0..diff.ops.len() {
+        let line: str = match diff.ops[i] {
+            .CreateTable { table } => "+ CREATE TABLE ".concat(format_qualified(table.schema, table.name)),
+            .DropTable { schema, name } => "- DROP TABLE ".concat(format_qualified(schema, name)),
+            .AddColumn { schema, table, column } => "+ ADD COLUMN "
+                .concat(format_qualified(schema, table))
+                .concat(".")
+                .concat(column.name)
+                .concat(" ")
+                .concat(column.sql_type),
+            .DropColumn { schema, table, column } => "- DROP COLUMN "
+                .concat(format_qualified(schema, table))
+                .concat(".")
+                .concat(column),
+            .AlterColumnType { schema, table, column, from_type, to_type, .. } => "~ ALTER COLUMN "
+                .concat(format_qualified(schema, table))
+                .concat(".")
+                .concat(column)
+                .concat(" TYPE ")
+                .concat(from_type)
+                .concat(" -> ")
+                .concat(to_type),
+            .AlterColumnNullability { schema, table, column, nullable, .. } => {
+                let target = if nullable { "NULL" } else { "NOT NULL" }
+                "~ ALTER COLUMN "
+                    .concat(format_qualified(schema, table))
+                    .concat(".")
+                    .concat(column)
+                    .concat(" ")
+                    .concat(target)
+            },
+            .AlterColumnDefault { schema, table, column, to_default, .. } => match to_default {
+                .Some(d) => "~ ALTER COLUMN "
+                    .concat(format_qualified(schema, table))
+                    .concat(".")
+                    .concat(column)
+                    .concat(" SET DEFAULT ")
+                    .concat(d),
+                .None => "~ ALTER COLUMN "
+                    .concat(format_qualified(schema, table))
+                    .concat(".")
+                    .concat(column)
+                    .concat(" DROP DEFAULT"),
+            },
+            .CreateIndex { index } => "+ CREATE INDEX "
+                .concat(index.name)
+                .concat(" ON ")
+                .concat(format_qualified(index.schema, index.table)),
+            .DropIndex { schema, table, name } => "- DROP INDEX "
+                .concat(name)
+                .concat(" ON ")
+                .concat(format_qualified(schema, table)),
+        }
+        lines.push(move line)
+    }
+    lines
+}
+
+/// Package rendered SQL DDL statements into a Blood `sql.Migration` script ready for `sql.migrate`.
+///
+/// Fails with `sql.Error.Usage` if `version <= 0`, `name` is blank, or `stmts` is empty.
+pub fn statements_to_migration(
+    version: i64,
+    name: str,
+    stmts: [str],
+) -> sql.Migration from {} fails { sql.Error } {
+    if version <= 0 || name.trim().is_empty() || stmts.is_empty() {
+        fail sql.Error.Usage
+    }
+    let up = std.text.with_capacity(stmts.len() * 64)
+    for i in 0..stmts.len() {
+        if i > 0 {
+            up.push("\n")
+        }
+        let s = stmts[i].trim()
+        if s.is_empty() {
+            fail sql.Error.Usage
+        }
+        up.push(s)
+        if !s.ends_with(";") {
+            up.push(";")
+        }
+    }
+    sql.Migration {
+        version,
+        name: name.clone(),
+        up,
+    }
+}
+
+/// Return `true` when two optional schema names refer to the same SQL schema
+/// (treating `.None` and `.Some("public")` as equivalent).
+pub fn spatter.internal.same_schema_opt(a: Option<str>, b: Option<str>) -> bool from {} {
+    match (a, b) {
+        (.None, .None) => true,
+        (.None, .Some(s)) => s.eq_ignore_ascii_case("public"),
+        (.Some(s), .None) => s.eq_ignore_ascii_case("public"),
+        (.Some(x), .Some(y)) => x.eq_ignore_ascii_case(y),
+    }
+}
+
+priv fn find_table_in_list(
+    tables: Vec<SchemaTable>,
+    schema: Option<str>,
+    name: str,
+) -> Option<SchemaTable> from {} {
+    for i in 0..tables.len() {
+        let t = tables[i]
+        if spatter.internal.same_schema_opt(t.schema, schema) && t.name.eq_ignore_ascii_case(name) {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_column_in_list(cols: Vec<SchemaColumn>, name: str) -> Option<SchemaColumn> from {} {
+    for i in 0..cols.len() {
+        if cols[i].name.eq_ignore_ascii_case(name) {
+            return .Some(cols[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn find_index_in_list(idxs: Vec<IndexDef>, name: str) -> Option<IndexDef> from {} {
+    for i in 0..idxs.len() {
+        if idxs[i].name.eq_ignore_ascii_case(name) {
+            return .Some(idxs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn ascii_upper(s: str) -> str from {} {
+    let bs: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(bs.len())
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b >= 'a' && b <= 'z' {
+            out.push(b - 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ascii_lower_outside_quotes(s: str) -> str from {} {
+    let bs: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(bs.len())
+    let in_quote = false
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == '\'' {
+            in_quote = !in_quote
+            out.push(b)
+        } else if !in_quote && b >= 'A' && b <= 'Z' {
+            out.push(b + 32u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Collapse runs of ASCII whitespace to single spaces and remove spaces adjacent to `(` / `)` / `,`.
+priv fn compact_sql_ws(s: str) -> str from {} {
+    let trimmed = s.trim()
+    let bs: [u8] = trimmed
+    let out: Vec<u8> = Vec.with_capacity<u8>(bs.len())
+    let prev_space = false
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let is_ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if is_ws {
+            prev_space = true
+            continue
+        }
+        if prev_space && !out.is_empty() {
+            let last = out[out.len() - 1]
+            if last != '(' && b != '(' && b != ')' && b != ',' {
+                out.push(' ')
+            }
+        }
+        prev_space = false
+        out.push(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_serial_type(raw: str) -> bool from {} {
+    let u = ascii_upper(raw.trim())
+    u == "SERIAL" || u == "SERIAL4" || u == "BIGSERIAL" || u == "SERIAL8"
+        || u == "SMALLSERIAL" || u == "SERIAL2"
+}
+
+/// Normalize a SQL column type string across PostgreSQL, MySQL, and SQLite aliases so
+/// equivalent types (e.g. `BIGSERIAL` vs `bigint`, `varchar(255)` vs `character varying(255)`,
+/// `INT` vs `INTEGER`) compare equal during diffing.
+pub fn spatter.internal.canonical_sql_type(raw: str) -> str from {} {
+    let u = compact_sql_ws(ascii_upper(raw))
+    if u == "INT8" || u == "BIGSERIAL" || u == "SERIAL8" { return "BIGINT" }
+    if u == "INT4" || u == "INT" || u == "SERIAL" || u == "SERIAL4" { return "INTEGER" }
+    if u == "INT2" || u == "SMALLSERIAL" || u == "SERIAL2" { return "SMALLINT" }
+    if u == "BOOL" { return "BOOLEAN" }
+    if u == "FLOAT4" { return "REAL" }
+    if u == "FLOAT8" { return "DOUBLE PRECISION" }
+    if u == "CHARACTER VARYING" { return "VARCHAR" }
+    if u.starts_with("CHARACTER VARYING(") {
+        return "VARCHAR".concat(u[17..u.len()])
+    }
+    if u == "CHARACTER" || u == "BPCHAR" { return "CHAR" }
+    if u.starts_with("CHARACTER(") {
+        return "CHAR".concat(u[9..u.len()])
+    }
+    if u.starts_with("BPCHAR(") {
+        return "CHAR".concat(u[6..u.len()])
+    }
+    if u == "TIMESTAMP WITH TIME ZONE" { return "TIMESTAMPTZ" }
+    if u == "TIMESTAMP WITHOUT TIME ZONE" { return "TIMESTAMP" }
+    if u == "TIME WITH TIME ZONE" { return "TIMETZ" }
+    if u == "TIME WITHOUT TIME ZONE" { return "TIME" }
+    if u == "DECIMAL" { return "NUMERIC" }
+    if u.starts_with("DECIMAL(") {
+        return "NUMERIC".concat(u[7..u.len()])
+    }
+    u
+}
+
+priv fn strip_outer_parens(s: str) -> str from {} {
+    let cur = s.trim().clone()
+    while cur.len() >= 2 && cur.starts_with("(") && cur.ends_with(")") {
+        let bs: [u8] = cur
+        let depth: i64 = 0
+        let balanced_outer = for i in 0..bs.len() {
+            if bs[i] == '(' {
+                depth += 1
+            } else if bs[i] == ')' {
+                depth -= 1
+                if depth == 0 && i + 1 < bs.len() {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if !balanced_outer || depth != 0 {
+            break
+        }
+        cur = cur[1..cur.len() - 1].trim().clone()
+    }
+    cur
+}
+
+/// Strip a trailing PostgreSQL `::<type>` cast suffix outside single quotes (e.g. `'ok'::text` -> `'ok'`).
+priv fn strip_pg_type_cast(s: str) -> str from {} {
+    let bs: [u8] = s
+    let in_quote = false
+    let paren_depth: u64 = 0
+    let cast_pos: Option<u64> = .None
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        if b == '\'' {
+            in_quote = !in_quote
+        } else if !in_quote {
+            if b == '(' {
+                paren_depth += 1
+            } else if b == ')' && paren_depth > 0 {
+                paren_depth -= 1
+            } else if paren_depth == 0 && b == ':' && i + 1 < bs.len() && bs[i + 1] == ':' {
+                cast_pos = .Some(i)
+                break
+            }
+        }
+        i += 1
+    }
+    match cast_pos {
+        .Some(pos) => s[0..pos].trim().clone(),
+        .None => s.clone(),
+    }
+}
+
+/// Normalize a column default expression for idempotent comparison across live introspection and derives.
+pub fn spatter.internal.canonical_default_sql(
+    col: SchemaColumn,
+) -> Option<str> from {} {
+    if col.generated_identity || is_serial_type(col.sql_type) {
+        return .None
+    }
+    let raw = match col.default_sql {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let trimmed = strip_outer_parens(raw)
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NULL") {
+        return .None
+    }
+    let lower = ascii_lower_outside_quotes(trimmed)
+    if lower.starts_with("nextval(") {
+        return .None
+    }
+    let no_cast = strip_pg_type_cast(lower)
+    let final_s = strip_outer_parens(no_cast)
+    if final_s.is_empty() || final_s.eq_ignore_ascii_case("null") {
+        return .None
+    }
+    .Some(final_s)
+}
+
+priv fn same_index_def(a: IndexDef, b: IndexDef) -> bool from {} {
+    if a.unique != b.unique { return false }
+    if a.columns.len() != b.columns.len() { return false }
+    for i in 0..a.columns.len() {
+        if !a.columns[i].eq_ignore_ascii_case(b.columns[i]) {
+            return false
+        }
+    }
+    let ma: IndexMethod = match a.method {
+        .Some(m) => m,
+        .None => IndexMethod.Btree,
+    }
+    let mb: IndexMethod = match b.method {
+        .Some(m) => m,
+        .None => IndexMethod.Btree,
+    }
+    if ma != mb { return false }
+    let wa: Option<str> = match a.where_sql {
+        .Some(w) => .Some(compact_sql_ws(strip_outer_parens(ascii_lower_outside_quotes(w)))),
+        .None => .None,
+    }
+    let wb: Option<str> = match b.where_sql {
+        .Some(w) => .Some(compact_sql_ws(strip_outer_parens(ascii_lower_outside_quotes(w)))),
+        .None => .None,
+    }
+    wa == wb
+}
+
+priv fn effective_nullable(c: SchemaColumn) -> bool from {} {
+    c.nullable && !c.primary_key
+}
+
+/// Diff two `Schema` snapshots (`from` = current database state, `to` = desired target state)
+/// and return a deterministic `SchemaDiff`.
+pub fn diff(from: Schema, to: Schema) -> SchemaDiff from {} {
+    let ops: Vec<SchemaOp> = []
+
+    // 1. New tables (in `to` order so FK parent tables precede child tables)
+    for i in 0..to.tables.len() {
+        let tgt = to.tables[i]
+        if find_table_in_list(from.tables, tgt.schema, tgt.name) is .None {
+            ops.push(.CreateTable { table: tgt.clone() })
+            for j in 0..tgt.indexes.len() {
+                let idx = tgt.indexes[j].clone()
+                if idx.table.is_empty() { idx.table = tgt.name.clone() }
+                if idx.schema is .None && tgt.schema is .Some(sch) {
+                    idx.schema = .Some(sch.clone())
+                }
+                ops.push(.CreateIndex { index: move idx })
+            }
+        }
+    }
+
+    // 2. Existing tables present in both `from` and `to`
+    for i in 0..to.tables.len() {
+        let tgt = to.tables[i]
+        let .Some(src) = find_table_in_list(from.tables, tgt.schema, tgt.name) else {
+            continue
+        }
+
+        // 2a. Drop removed or changed indexes first (before dropping/altering indexed columns)
+        for j in 0..src.indexes.len() {
+            let s_idx = src.indexes[j]
+            match find_index_in_list(tgt.indexes, s_idx.name) {
+                .None => ops.push(.DropIndex {
+                    schema: tgt.schema.clone(),
+                    table: tgt.name.clone(),
+                    name: s_idx.name.clone(),
+                }),
+                .Some(t_idx) => {
+                    if !same_index_def(s_idx, t_idx) {
+                        ops.push(.DropIndex {
+                            schema: tgt.schema.clone(),
+                            table: tgt.name.clone(),
+                            name: s_idx.name.clone(),
+                        })
+                    }
+                },
+            }
+        }
+
+        // 2b. Add new columns & alter modified columns
+        for j in 0..tgt.columns.len() {
+            let t_col = tgt.columns[j]
+            match find_column_in_list(src.columns, t_col.name) {
+                .None => ops.push(.AddColumn {
+                    schema: tgt.schema.clone(),
+                    table: tgt.name.clone(),
+                    column: t_col.clone(),
+                }),
+                .Some(s_col) => {
+                    let s_ty = spatter.internal.canonical_sql_type(s_col.sql_type)
+                    let t_ty = spatter.internal.canonical_sql_type(t_col.sql_type)
+                    if s_ty != t_ty || s_col.unsigned != t_col.unsigned {
+                        ops.push(.AlterColumnType {
+                            schema: tgt.schema.clone(),
+                            table: tgt.name.clone(),
+                            column: t_col.name.clone(),
+                            from_type: s_col.sql_type.clone(),
+                            to_type: t_col.sql_type.clone(),
+                            desired: t_col.clone(),
+                        })
+                    }
+                    let s_null = effective_nullable(s_col)
+                    let t_null = effective_nullable(t_col)
+                    if s_null != t_null {
+                        ops.push(.AlterColumnNullability {
+                            schema: tgt.schema.clone(),
+                            table: tgt.name.clone(),
+                            column: t_col.name.clone(),
+                            nullable: t_null,
+                            desired: t_col.clone(),
+                        })
+                    }
+                    let s_def = spatter.internal.canonical_default_sql(s_col)
+                    let t_def = spatter.internal.canonical_default_sql(t_col)
+                    if s_def != t_def {
+                        ops.push(.AlterColumnDefault {
+                            schema: tgt.schema.clone(),
+                            table: tgt.name.clone(),
+                            column: t_col.name.clone(),
+                            from_default: s_col.default_sql.clone(),
+                            to_default: t_col.default_sql.clone(),
+                            desired: t_col.clone(),
+                        })
+                    }
+                },
+            }
+        }
+
+        // 2c. Drop removed columns
+        for j in 0..src.columns.len() {
+            let s_col = src.columns[j]
+            if find_column_in_list(tgt.columns, s_col.name) is .None {
+                ops.push(.DropColumn {
+                    schema: tgt.schema.clone(),
+                    table: tgt.name.clone(),
+                    column: s_col.name.clone(),
+                })
+            }
+        }
+
+        // 2d. Create new or modified indexes
+        for j in 0..tgt.indexes.len() {
+            let t_idx = tgt.indexes[j].clone()
+            if t_idx.table.is_empty() { t_idx.table = tgt.name.clone() }
+            if t_idx.schema is .None && tgt.schema is .Some(sch) {
+                t_idx.schema = .Some(sch.clone())
+            }
+            match find_index_in_list(src.indexes, t_idx.name) {
+                .None => ops.push(.CreateIndex { index: move t_idx }),
+                .Some(s_idx) => {
+                    if !same_index_def(s_idx, t_idx) {
+                        ops.push(.CreateIndex { index: move t_idx })
+                    }
+                },
+            }
+        }
+    }
+
+    // 3. Dropped tables (in reverse `from` order so child tables drop before parent tables)
+    let n_from = from.tables.len()
+    for rev in 0..n_from {
+        let idx = n_from - 1 - rev
+        let src = from.tables[idx]
+        if find_table_in_list(to.tables, src.schema, src.name) is .None {
+            ops.push(.DropTable {
+                schema: src.schema.clone(),
+                name: src.name.clone(),
+            })
+        }
+    }
+
+    SchemaDiff {
+        ops,
+        from_tables: from.tables.clone(),
+        target_tables: to.tables.clone(),
+    }
+}

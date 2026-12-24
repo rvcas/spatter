@@ -1,0 +1,158 @@
+/// MySQL 8.0+ SQL diff renderer and migration generator.
+///
+/// Turns a dialect-agnostic `spatter.SchemaDiff` into backtick-quoted MySQL DDL statements.
+/// Multiple column alterations on the same `(table, column)` are coalesced into a single
+/// `ALTER TABLE \`t\` MODIFY COLUMN \`c\` <full definition>` statement.
+namespace spatter.mysql
+
+priv fn push_mysql_col_def(mut out: str, c: spatter.SchemaColumn) from {} fails { sql.Error } {
+    spatter.validate_ident(c.name)?
+    out.push(spatter.quote_backtick(c.name))
+    out.push(" ")
+    out.push(c.sql_type)
+    if c.unsigned {
+        out.push(" UNSIGNED")
+    }
+    if !c.nullable || c.primary_key || c.auto_increment {
+        out.push(" NOT NULL")
+    }
+    if c.auto_increment {
+        out.push(" AUTO_INCREMENT")
+    }
+    if c.default_sql is .Some(def) {
+        out.push(" DEFAULT ")
+        out.push(def)
+    }
+    if c.on_update_sql is .Some(upd) {
+        out.push(" ON UPDATE ")
+        out.push(upd)
+    }
+    if c.unique {
+        out.push(" UNIQUE")
+    }
+    if c.check_sql is .Some(chk) {
+        out.push(" CHECK (")
+        out.push(chk)
+        out.push(")")
+    }
+}
+
+priv fn mysql_qualified_name(schema: Option<str>, table: str) -> str from {} fails { sql.Error } {
+    let out = std.text.with_capacity(48)
+    if schema is .Some(sch) {
+        spatter.validate_ident(sch)?
+        out.push(spatter.quote_backtick(sch))
+        out.push(".")
+    }
+    spatter.validate_ident(table)?
+    out.push(spatter.quote_backtick(table))
+    out
+}
+
+priv fn contains_key(keys: Vec<str>, target: str) -> bool from {} {
+    for i in 0..keys.len() {
+        if keys[i].eq_ignore_ascii_case(target) {
+            return true
+        }
+    }
+    false
+}
+
+/// Render a `spatter.SchemaDiff` into MySQL 8.0+ DDL statements.
+///
+/// Fails with `sql.Error.Usage` if `diff` contains `DropTable` or `DropColumn` and
+/// `opts.allow_destructive` is `false`.
+pub fn diff_sql(
+    diff: spatter.SchemaDiff,
+    opts: spatter.DiffOptions = spatter.DiffOptions {},
+) -> Vec<str> from {} fails { sql.Error } {
+    if !opts.allow_destructive && diff.has_destructive() {
+        fail sql.Error.Usage
+    }
+    let stmts: Vec<str> = Vec.with_capacity<str>(diff.ops.len())
+    let modified_cols: Vec<str> = []
+
+    for i in 0..diff.ops.len() {
+        match diff.ops[i] {
+            .CreateTable { table } => {
+                stmts.push(create_table_sql(table, true)?)
+            },
+            .DropTable { name, .. } => {
+                stmts.push(drop_table_sql(name, spatter.DropOptions { if_exists: true, cascade: false })?)
+            },
+            .AddColumn { schema, table, column } => {
+                let qtbl = mysql_qualified_name(schema, table)?
+                let out = std.text.with_capacity(96)
+                out.push("ALTER TABLE ")
+                out.push(qtbl)
+                out.push(" ADD COLUMN ")
+                push_mysql_col_def(mut out, column)?
+                stmts.push(move out)
+                if column.references is .Some(fk) {
+                    let fk_out = std.text.with_capacity(96)
+                    fk_out.push("ALTER TABLE ")
+                    fk_out.push(qtbl)
+                    fk_out.push(" ADD FOREIGN KEY (")
+                    fk_out.push(spatter.quote_backtick(column.name))
+                    fk_out.push(") REFERENCES ")
+                    fk_out.push(mysql_qualified_name(fk.ref_schema, fk.ref_table)?)
+                    fk_out.push(" (")
+                    spatter.validate_ident(fk.ref_column)?
+                    fk_out.push(spatter.quote_backtick(fk.ref_column))
+                    fk_out.push(")")
+                    if fk.on_delete is .Some(act) {
+                        fk_out.push(" ON DELETE ")
+                        fk_out.push(act.to_sql())
+                    }
+                    if fk.on_update is .Some(act) {
+                        fk_out.push(" ON UPDATE ")
+                        fk_out.push(act.to_sql())
+                    }
+                    stmts.push(move fk_out)
+                }
+            },
+            .DropColumn { schema, table, column } => {
+                let qtbl = mysql_qualified_name(schema, table)?
+                spatter.validate_ident(column)?
+                let out = "ALTER TABLE "
+                    .concat(qtbl)
+                    .concat(" DROP COLUMN ")
+                    .concat(spatter.quote_backtick(column))
+                stmts.push(move out)
+            },
+            .AlterColumnType { schema, table, column, desired, .. }
+            | .AlterColumnNullability { schema, table, column, desired, .. }
+            | .AlterColumnDefault { schema, table, column, desired, .. } => {
+                let key = table.concat(".").concat(column)
+                if !contains_key(modified_cols, key) {
+                    modified_cols.push(move key)
+                    let qtbl = mysql_qualified_name(schema, table)?
+                    let out = std.text.with_capacity(96)
+                    out.push("ALTER TABLE ")
+                    out.push(qtbl)
+                    out.push(" MODIFY COLUMN ")
+                    push_mysql_col_def(mut out, desired)?
+                    stmts.push(move out)
+                }
+            },
+            .CreateIndex { index } => {
+                stmts.push(create_index_sql(index)?)
+            },
+            .DropIndex { table, name, .. } => {
+                stmts.push(drop_index_sql(table, name)?)
+            },
+        }
+    }
+    stmts
+}
+
+/// Render a `spatter.SchemaDiff` into a Blood `sql.Migration` for MySQL.
+pub fn diff_migration(
+    diff: spatter.SchemaDiff,
+    version: i64,
+    name: str,
+    opts: spatter.DiffOptions = spatter.DiffOptions {},
+) -> sql.Migration from {} fails { sql.Error } {
+    let stmts = diff_sql(diff, opts)?
+    spatter.statements_to_migration(version, name, stmts.view_of())?
+}

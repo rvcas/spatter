@@ -1,0 +1,133 @@
+---
+title: Migrations & Schema Push
+description: Diff derived table schemas, generate Blood sql.Migration values, and push schema changes to SQLite or PostgreSQL.
+---
+
+Every derived table exposes `T.schema() -> spatter.SchemaTable`. Collect your tables into a `spatter.Schema` to diff two snapshots, render dialect DDL, generate Blood `sql.Migration` scripts, or introspect and push directly to a live database.
+
+```blood
+let desired = spatter.Schema.new([
+    User.schema().with_index(spatter.IndexDef {
+        name: "idx_users_email",
+        table: "users",
+        columns: ["email"],
+        unique: true,
+    }),
+    Post.schema(),
+])
+```
+
+## Diffing two schemas
+
+`spatter.diff(from, to)` returns a dialect-agnostic `spatter.SchemaDiff`:
+
+```blood
+let d = spatter.diff(v1_schema, v2_schema)
+
+if !d.is_empty() {
+    let lines = d.summary()        // Vec<str>, e.g. "+ ADD COLUMN users.role TEXT"
+    let dangerous = d.has_destructive() // true when any DropTable or DropColumn is present
+}
+```
+
+Type aliases (`BIGSERIAL`/`BIGINT`/`int8`, `varchar(255)`/`character varying(255)`, `INT`/`INTEGER`), PostgreSQL type casts on defaults (`'ok'` vs `'ok'::text`), sequence defaults (`nextval(...)`), and default B-Tree index methods are normalized so identical live and derived schemas produce an empty diff.
+
+### Operations
+
+`d.ops` is a `Vec<spatter.SchemaOp>` with variants:
+
+- `CreateTable { table }`
+- `DropTable { schema, name }`
+- `AddColumn { schema, table, column }`
+- `DropColumn { schema, table, column }`
+- `AlterColumnType { schema, table, column, from_type, to_type, desired }`
+- `AlterColumnNullability { schema, table, column, nullable, desired }`
+- `AlterColumnDefault { schema, table, column, from_default, to_default, desired }`
+- `CreateIndex { index }`
+- `DropIndex { schema, table, name }`
+
+## Rendering SQL and `sql.Migration`
+
+Each dialect renders `SchemaDiff` into dialect-native DDL statements or a `sql.Migration` compatible with Blood's `sql.migrate`:
+
+```blood
+// PostgreSQL
+let pg_stmts = spatter.pg.diff_sql(d)?
+let pg_mig = spatter.pg.diff_migration(d, 2, "add_user_role")?
+
+// MySQL (coalesces multiple column changes into one MODIFY COLUMN)
+let mysql_stmts = spatter.mysql.diff_sql(d)?
+let mysql_mig = spatter.mysql.diff_migration(d, 2, "add_user_role")?
+
+// SQLite (uses native ALTER TABLE or automatic 12-step table rebuilds)
+let sqlite_stmts = spatter.sqlite.diff_sql(d)?
+let sqlite_mig = spatter.sqlite.diff_migration(d, 2, "add_user_role")?
+```
+
+Pass generated migrations directly to Blood's built-in migrator:
+
+```blood
+let applied = sql.migrate([m1, m2])?
+```
+
+## Destructive guard
+
+`DROP TABLE` and `DROP COLUMN` fail with `sql.Error.Usage` by default. Pass `allow_destructive: true` to opt in:
+
+```blood
+let stmts = spatter.pg.diff_sql(d, spatter.DiffOptions {
+    allow_destructive: true,
+})?
+```
+
+## SQLite table rebuilds
+
+SQLite does not support `ALTER COLUMN` and restricts `ALTER TABLE ADD COLUMN` for `UNIQUE`, `PRIMARY KEY`, or non-null columns without defaults. When a diff requires one of those changes, `spatter.sqlite.diff_sql` automatically emits a table rebuild:
+
+1. `CREATE TABLE "__spatter_rebuild_<table>" (...)` with the full target definition
+2. `INSERT INTO "__spatter_rebuild_<table>" (<shared cols>) SELECT <shared cols> FROM "<table>"`
+3. `DROP TABLE "<table>"`
+4. `ALTER TABLE "__spatter_rebuild_<table>" RENAME TO "<table>"`
+5. `CREATE INDEX IF NOT EXISTS ...` for every index on the target table
+
+Check `spatter.sqlite.diff_needs_rebuild(d)` to inspect whether a diff triggers a rebuild, or disable rebuilds with `DiffOptions { allow_table_rebuild: false }` (which fails with `sql.Error.Usage` instead).
+
+During `spatter.sqlite.push`, Spatter checks `PRAGMA foreign_keys`, temporarily disables it outside the transaction when a rebuild is needed (per SQLite's 12-step procedure), runs the rebuild atomically inside `sql.tx_write`, and restores `PRAGMA foreign_keys = ON` afterward.
+
+## Live introspection and push
+
+SQLite and PostgreSQL support live introspection, dry-run planning (`plan_push`), and transactional execution (`push`). Both skip Blood's `schema_migrations` table automatically.
+
+### SQLite
+
+```blood
+let current = spatter.sqlite.introspect()?
+let plan = spatter.sqlite.plan_push(desired)?
+
+if !plan.is_empty() {
+    let applied = spatter.sqlite.push(desired)?
+}
+```
+
+To permit dropping removed tables or columns during a push:
+
+```blood
+let applied = spatter.sqlite.push(desired, spatter.PushOptions {
+    allow_destructive: true,
+})?
+```
+
+### PostgreSQL
+
+Pass the target schema name (defaults to `"public"`):
+
+```blood
+let current = spatter.pg.introspect("app")?
+let plan = spatter.pg.plan_push(desired, "app")?
+
+if !plan.is_empty() {
+    let applied = spatter.pg.push(desired, "app")?
+}
+```
+
+For non-`public` schemas, `spatter.pg.push` runs `CREATE SCHEMA IF NOT EXISTS` inside the same transaction before applying table and index DDL.

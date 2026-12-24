@@ -160,8 +160,7 @@ priv fn build_pg_table_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { s
     spatter.internal.emit_table_derive_plan(
         s,
         owner,
-        hdr.table_name,
-        hdr.schema_name,
+        schema_tbl,
         ddl_sql,
         planned,
         pk_idx,

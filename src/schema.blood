@@ -124,6 +124,83 @@ pub struct SchemaTable {
     pub without_rowid: bool = false,
 }
 
+/// Attach a secondary index to a `SchemaTable`, inheriting table name/schema if unset on `idx`.
+pub fn SchemaTable.with_index(move tbl: SchemaTable, move idx: IndexDef) -> SchemaTable {
+    let entry = move idx
+    if entry.table.is_empty() {
+        entry.table = tbl.name.clone()
+    }
+    if entry.schema is .None && tbl.schema is .Some(sch) {
+        entry.schema = .Some(sch.clone())
+    }
+    tbl.indexes.push(move entry)
+    move tbl
+}
+
+/// Attach multiple secondary indexes to a `SchemaTable`.
+pub fn SchemaTable.with_indexes(move tbl: SchemaTable, idxs: [IndexDef]) -> SchemaTable {
+    let out = move tbl
+    for i in 0..idxs.len() {
+        out = out.with_index(idxs[i].clone())
+    }
+    out
+}
+
+/// Attach a table-level multi-column unique constraint to a `SchemaTable`.
+pub fn SchemaTable.with_unique(move tbl: SchemaTable, move u: UniqueConstraint) -> SchemaTable {
+    tbl.unique_constraints.push(move u)
+    move tbl
+}
+
+/// Attach a table-level check constraint to a `SchemaTable`.
+pub fn SchemaTable.with_check(move tbl: SchemaTable, move ck: CheckConstraint) -> SchemaTable {
+    tbl.check_constraints.push(move ck)
+    move tbl
+}
+
+/// Collection of declarative table schemas representing a database (or PostgreSQL schema) snapshot.
+@derive(Eq, Show)
+pub struct Schema {
+    pub tables: Vec<SchemaTable> = [],
+}
+
+/// Build an empty `Schema`.
+pub fn Schema.empty() -> Schema from {} {
+    Schema { tables: [] }
+}
+
+/// Build a `Schema` from a slice of `SchemaTable` definitions (typically `T.schema()`).
+pub fn Schema.new(tables: [SchemaTable]) -> Schema from {} {
+    let out: Vec<SchemaTable> = Vec.with_capacity<SchemaTable>(tables.len())
+    for i in 0..tables.len() {
+        out.push(tables[i].clone())
+    }
+    Schema { tables: out }
+}
+
+/// Append a `SchemaTable` to a `Schema`.
+pub fn Schema.with_table(move s: Schema, move tbl: SchemaTable) -> Schema {
+    s.tables.push(move tbl)
+    move s
+}
+
+/// Look up a table by optional schema name and table name (case-insensitive ASCII match).
+pub fn Schema.find_table(s: Schema, schema: Option<str>, name: str) -> Option<SchemaTable> from {} {
+    for i in 0..s.tables.len() {
+        let t = s.tables[i]
+        let schema_ok = match (t.schema, schema) {
+            (.None, .None) => true,
+            (.Some(a), .Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        }
+        if schema_ok && t.name.eq_ignore_ascii_case(name) {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+
 /// Parse a `"table.column"` or `"schema.table.column"` reference string into a `ForeignKey`.
 /// Fails with `sql.Error.Usage` if any segment is missing or invalid.
 pub fn parse_foreign_key_ref(

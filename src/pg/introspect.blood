@@ -1,0 +1,286 @@
+/// Live PostgreSQL schema introspection (`introspect`) and push workflow (`plan_push`, `push`).
+///
+/// Reads live PostgreSQL metadata from `information_schema` and `pg_catalog` (`pg_index`,
+/// `pg_class`, `pg_namespace`, `pg_am`, `pg_constraint`), skipping Blood's
+/// `schema_migrations` table.
+namespace spatter.pg
+
+@derive(sql.Row)
+priv struct PgTableRow {
+    pub table_name: str,
+}
+
+@derive(sql.Row)
+priv struct PgColRow {
+    pub table_name: str,
+    pub column_name: str,
+    pub data_type: str,
+    pub udt_name: str,
+    pub char_max_len: Option<i64>,
+    pub num_prec: Option<i64>,
+    pub num_scale: Option<i64>,
+    pub is_nullable: str,
+    pub column_default: Option<str>,
+    pub is_identity: str,
+}
+
+@derive(sql.Row)
+priv struct PgConstraintColRow {
+    pub table_name: str,
+    pub constraint_name: str,
+    pub constraint_type: str,
+    pub column_name: str,
+}
+
+@derive(sql.Row)
+priv struct PgIndexColRow {
+    pub table_name: str,
+    pub index_name: str,
+    pub is_unique: bool,
+    pub method_name: str,
+    pub where_sql: Option<str>,
+    pub column_name: str,
+}
+
+priv fn pg_array_base_type(udt: str) -> str from {} {
+    if udt == "_int2" { return "SMALLINT[]" }
+    if udt == "_int4" { return "INTEGER[]" }
+    if udt == "_int8" { return "BIGINT[]" }
+    if udt == "_float4" { return "REAL[]" }
+    if udt == "_float8" { return "DOUBLE PRECISION[]" }
+    if udt == "_bool" { return "BOOLEAN[]" }
+    if udt == "_text" { return "TEXT[]" }
+    if udt == "_varchar" { return "VARCHAR[]" }
+    if udt == "_uuid" { return "UUID[]" }
+    if udt == "_jsonb" { return "JSONB[]" }
+    if udt.starts_with("_") && udt.len() > 1 {
+        return udt[1..udt.len()].concat("[]")
+    }
+    udt.clone()
+}
+
+priv fn i64_str(n: i64) -> str from {} {
+    let out = std.text.with_capacity(16)
+    std.text.push_i64(mut out, n)
+    out
+}
+
+priv fn format_pg_type(row: PgColRow) -> str from {} {
+    if row.data_type == "character varying" {
+        return match row.char_max_len {
+            .Some(n) => "VARCHAR(".concat(i64_str(n)).concat(")"),
+            .None => "VARCHAR",
+        }
+    }
+    if row.data_type == "character" {
+        return match row.char_max_len {
+            .Some(n) => "CHAR(".concat(i64_str(n)).concat(")"),
+            .None => "CHAR",
+        }
+    }
+    if row.data_type == "numeric" {
+        return match (row.num_prec, row.num_scale) {
+            (.Some(p), .Some(s)) => "NUMERIC(".concat(i64_str(p)).concat(",").concat(i64_str(s)).concat(")"),
+            (.Some(p), .None) => "NUMERIC(".concat(i64_str(p)).concat(")"),
+            _ => "NUMERIC",
+        }
+    }
+    if row.data_type == "ARRAY" {
+        return pg_array_base_type(row.udt_name)
+    }
+    if row.data_type == "USER-DEFINED" {
+        return row.udt_name.clone()
+    }
+    row.data_type.clone()
+}
+
+priv fn parse_pg_index_method(raw: str) -> Option<spatter.IndexMethod> from {} {
+    if raw.eq_ignore_ascii_case("btree") { return .None }
+    if raw.eq_ignore_ascii_case("hash") { return .Some(.Hash) }
+    if raw.eq_ignore_ascii_case("gin") { return .Some(.Gin) }
+    if raw.eq_ignore_ascii_case("gist") { return .Some(.Gist) }
+    if raw.eq_ignore_ascii_case("brin") { return .Some(.Brin) }
+    .None
+}
+
+priv fn count_constraint_cols(
+    rows: Vec<PgConstraintColRow>,
+    table_name: str,
+    constraint_name: str,
+) -> u64 from {} {
+    let n: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].table_name == table_name && rows[i].constraint_name == constraint_name {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Introspect a PostgreSQL schema (default `"public"`) into a `spatter.Schema`.
+///
+/// Skips Blood's `schema_migrations` table and constraint-backing indexes (PK/UNIQUE) so
+/// secondary indexes match `SchemaTable.indexes` cleanly.
+/// Fails with `sql.Error.Usage` if the active `sql.Db` is not PostgreSQL or `schema` is invalid.
+pub fn introspect(schema: str = "public") -> spatter.Schema needs { sql.Db } fails { sql.Error } {
+    if !(sql.Db.dialect() is .Postgres) {
+        fail sql.Error.Usage
+    }
+    spatter.validate_ident(schema)?
+
+    let tbl_rows = sql.query_as<PgTableRow>(
+        "SELECT table_name::text AS table_name FROM information_schema.tables WHERE table_schema = $1 AND table_type = 'BASE TABLE' AND table_name <> 'schema_migrations' ORDER BY table_name ASC",
+        [sql.Val.Text(schema.clone())],
+    )?
+    if tbl_rows.is_empty() {
+        return spatter.Schema.empty()
+    }
+
+    let col_rows = sql.query_as<PgColRow>(
+        "SELECT table_name::text AS table_name, column_name::text AS column_name, data_type::text AS data_type, udt_name::text AS udt_name, character_maximum_length::bigint AS char_max_len, numeric_precision::bigint AS num_prec, numeric_scale::bigint AS num_scale, is_nullable::text AS is_nullable, column_default::text AS column_default, is_identity::text AS is_identity FROM information_schema.columns WHERE table_schema = $1 ORDER BY table_name ASC, ordinal_position ASC",
+        [sql.Val.Text(schema.clone())],
+    )?
+    let con_rows = sql.query_as<PgConstraintColRow>(
+        "SELECT tc.table_name::text AS table_name, tc.constraint_name::text AS constraint_name, tc.constraint_type::text AS constraint_type, kcu.column_name::text AS column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema WHERE tc.table_schema = $1 AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE') ORDER BY tc.table_name ASC, tc.constraint_name ASC, kcu.ordinal_position ASC",
+        [sql.Val.Text(schema.clone())],
+    )?
+    let idx_rows = sql.query_as<PgIndexColRow>(
+        "SELECT t.relname::text AS table_name, i.relname::text AS index_name, ix.indisunique AS is_unique, am.amname::text AS method_name, pg_get_expr(ix.indpred, ix.indrelid)::text AS where_sql, a.attname::text AS column_name FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid JOIN pg_class t ON t.oid = ix.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_am am ON am.oid = i.relam JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum WHERE n.nspname = $1 AND t.relkind = 'r' AND t.relname <> 'schema_migrations' AND NOT ix.indisprimary AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = ix.indexrelid) ORDER BY t.relname ASC, i.relname ASC, k.ord ASC",
+        [sql.Val.Text(schema.clone())],
+    )?
+
+    let schema_opt: Option<str> = if schema.eq_ignore_ascii_case("public") {
+        .None
+    } else {
+        .Some(schema.clone())
+    }
+
+    let tables: Vec<spatter.SchemaTable> = Vec.with_capacity<spatter.SchemaTable>(tbl_rows.len())
+    for ti in 0..tbl_rows.len() {
+        let tname = tbl_rows[ti].table_name.clone()
+        let cols: Vec<spatter.SchemaColumn> = []
+        let composite_pk: Vec<str> = []
+
+        for ci in 0..col_rows.len() {
+            if col_rows[ci].table_name != tname { continue }
+            let cr = col_rows[ci]
+            let is_single_pk = false
+            let is_unique = false
+            for ki in 0..con_rows.len() {
+                if con_rows[ki].table_name != tname || con_rows[ki].column_name != cr.column_name {
+                    continue
+                }
+                let width = count_constraint_cols(con_rows, tname, con_rows[ki].constraint_name)
+                if con_rows[ki].constraint_type == "PRIMARY KEY" {
+                    if width == 1 {
+                        is_single_pk = true
+                    } else {
+                        composite_pk.push(cr.column_name.clone())
+                    }
+                } else if con_rows[ki].constraint_type == "UNIQUE" && width == 1 {
+                    is_unique = true
+                }
+            }
+            let is_ident = cr.is_identity.eq_ignore_ascii_case("YES")
+            cols.push(spatter.SchemaColumn {
+                name: cr.column_name.clone(),
+                sql_type: format_pg_type(cr),
+                nullable: cr.is_nullable.eq_ignore_ascii_case("YES") && !is_single_pk,
+                primary_key: is_single_pk,
+                unique: is_unique,
+                default_sql: cr.column_default.clone(),
+                generated_identity: is_ident,
+                auto_increment: false,
+                unsigned: false,
+                on_update_sql: .None,
+                references: .None,
+                check_sql: .None,
+            })
+        }
+
+        // Group ordered index column rows into IndexDef records
+        let indexes: Vec<spatter.IndexDef> = []
+        for ii in 0..idx_rows.len() {
+            if idx_rows[ii].table_name != tname { continue }
+            let ir = idx_rows[ii]
+            let found_pos: Option<u64> = for k in 0..indexes.len() {
+                if indexes[k].name == ir.index_name {
+                    break .Some(k)
+                }
+            } else {
+                .None
+            }
+            match found_pos {
+                .Some(pos) => indexes[pos].columns.push(ir.column_name.clone()),
+                .None => indexes.push(spatter.IndexDef {
+                    name: ir.index_name.clone(),
+                    schema: schema_opt.clone(),
+                    table: tname.clone(),
+                    columns: [ir.column_name.clone()],
+                    unique: ir.is_unique,
+                    method: parse_pg_index_method(ir.method_name),
+                    where_sql: ir.where_sql.clone(),
+                }),
+            }
+        }
+
+        tables.push(spatter.SchemaTable {
+            schema: schema_opt.clone(),
+            name: tname,
+            columns: cols,
+            primary_key_cols: composite_pk,
+            unique_constraints: [],
+            check_constraints: [],
+            indexes,
+            engine: .None,
+            charset: .None,
+            collation: .None,
+            strict: false,
+            without_rowid: false,
+        })
+    }
+
+    spatter.Schema { tables }
+}
+
+/// Introspect a PostgreSQL schema, diff against `desired`, and render SQL without executing it.
+pub fn plan_push(
+    desired: spatter.Schema,
+    schema: str = "public",
+    opts: spatter.PushOptions = spatter.PushOptions {},
+) -> spatter.PushPlan needs { sql.Db } fails { sql.Error } {
+    let current = introspect(schema)?
+    let diff = spatter.diff(current, desired)
+    let statements = diff_sql(diff, opts.to_diff_options())?
+    spatter.PushPlan { diff, statements }
+}
+
+/// Introspect a PostgreSQL schema, diff against `desired`, and apply the planned DDL atomically.
+///
+/// For non-`public` schemas, ensures the schema exists (`CREATE SCHEMA IF NOT EXISTS`) before
+/// applying the diff statements inside a single transaction.
+pub fn push(
+    desired: spatter.Schema,
+    schema: str = "public",
+    opts: spatter.PushOptions = spatter.PushOptions {},
+) -> spatter.PushPlan needs { sql.Db } fails { sql.Error } {
+    let plan = plan_push(desired, schema, opts)?
+    if plan.is_empty() {
+        return plan
+    }
+    let ensure_schema: Option<str> = if schema.eq_ignore_ascii_case("public") {
+        .None
+    } else {
+        .Some(create_schema_sql(schema, true)?)
+    }
+    let stmts = plan.statements.clone()
+    sql.tx_write(|mut t: sql.Tx| -> () {
+        if ensure_schema is .Some(cs) {
+            let _ = t.exec(sql.frag(cs))?
+        }
+        for i in 0..stmts.len() {
+            let _ = t.exec(sql.frag(stmts[i]))?
+        }
+    })?
+    plan
+}

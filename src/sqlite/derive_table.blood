@@ -153,8 +153,7 @@ priv fn build_sqlite_table_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails
     spatter.internal.emit_table_derive_plan(
         s,
         owner,
-        tname,
-        .None,
+        schema_tbl,
         ddl_sql,
         planned,
         pk_idx,
