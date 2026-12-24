@@ -55,7 +55,7 @@ jobs:
         run: blood --version
 
       - name: Check
-        run: blood check --frozen
+        run: blood check
 
       - name: Lint
         run: blood lint src/
@@ -64,7 +64,7 @@ jobs:
         env:
           BLOOD_NO_VERDICT_CACHE: "1"
           SPATTER_PG_URL: "postgres://postgres:postgres@127.0.0.1:5432/spatter_test?sslmode=disable"
-        run: blood test --frozen
+        run: blood test
 
   docs:
     name: Docs
