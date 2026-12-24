@@ -1,15 +1,9 @@
 ---
 title: Connecting to a Database
-description: Bootstrap PostgreSQL, SQLite, or MySQL with Blood's sql.Db effect and wire it into Spatter.
+description: Wire Blood's sql.Db service layer into Spatter for PostgreSQL, SQLite, and MySQL.
 ---
 
-Unlike ORMs that require creating a `db` client object and threading it into every query, Spatter executes through Blood's `sql.Db` service effect.
-
-You open and `provide` your database driver once at your application boundary (`main()` or a test block), and any function downstream simply declares `needs { sql.Db }` and calls Spatter builders directly.
-
-## How Spatter resolves your database
-
-Functions that run Spatter queries declare `needs { sql.Db } fails { sql.Error }` — they never take a connection handle as a parameter:
+Spatter executes queries through Blood's `sql.Db` service effect rather than a client handle passed to every call. Any function that queries the database declares `needs { sql.Db } fails { sql.Error }`:
 
 ```blood
 fn find_user_by_email(email: str) -> Option<User>
@@ -23,20 +17,13 @@ fn find_user_by_email(email: str) -> Option<User>
 }
 ```
 
-At startup, wrap your application in a `provide { ... }` block supplying a driver layer (`sql.pg.Pooled`, `sql.pg.Open`, `sql.sqlite.Open`, or `sql.sqlite.Memory`). Spatter also checks `sql.Db.dialect()` on every call so running a PostgreSQL query against a SQLite connection fails immediately with `sql.Error.Usage`.
+At startup (or in a test), wrap the scope in `provide { ... }` with a driver layer. Spatter checks `sql.Db.dialect()` before executing so running a PostgreSQL builder against a SQLite connection returns `sql.Error.Usage`.
 
-## Driver bootstrap examples
+## Driver setup
 
 <Tabs>
   <TabItem label="PostgreSQL">
-    Add Blood's PostgreSQL driver with its required capabilities:
-
-    ```sh
-    blood pkg add sql.pg --caps Clock,Fs,Net,Random
-    blood pkg lock
-    ```
-
-    Open a shared connection pool from a URL with `sql.pg.Pool.open_url` and attach it with `provide { sql.pg.Pooled(pool) }`:
+    Install the driver with `blood pkg add sql.pg --caps Clock,Fs,Net,Random`, open a pool from a connection URL, and attach it with `sql.pg.Pooled`:
 
     ```blood
     pub fn main() fails { sql.Error } {
@@ -44,11 +31,6 @@ At startup, wrap your application in a `provide { ... }` block supplying a drive
         defer pool.close()
 
         provide { sql.pg.Pooled(pool) } {
-            // Apply schema DDL once via Blood's built-in migration runner
-            let _ = sql.migrate([
-                sql.Migration { version: 1, name: "create_users", up: User.create_table_sql() },
-            ])?
-
             let created = User.insert()
                 .values(.{ email: "ada@acme.com" })
                 .returning_one()?
@@ -59,7 +41,7 @@ At startup, wrap your application in a `provide { ... }` block supplying a drive
     }
     ```
 
-    To configure pool limits, statement caching, or custom connection options, pass a `sql.pg.PoolConfig` to `sql.pg.Open` (which owns and closes the pool automatically when the `provide` block exits):
+    When you need custom pool bounds or statement cache settings, pass a `sql.pg.PoolConfig` to `sql.pg.Open`, which closes the pool when the `provide` block exits:
 
     ```blood
     let cfg = sql.pg.PoolConfig {
@@ -72,7 +54,7 @@ At startup, wrap your application in a `provide { ... }` block supplying a drive
         },
         max_size: 20,
         min_idle: 2,
-        // Set stmt_cache: .Off behind PgBouncer in transaction pooling mode
+        // Disable prepared statements behind PgBouncer in transaction pooling mode
         stmt_cache: .Lru { cap: 64 },
     }
 
@@ -81,28 +63,17 @@ At startup, wrap your application in a `provide { ... }` block supplying a drive
     }
     ```
 
-    <Aside type="caution" title="Pre-alpha TLS note">
-      Blood's built-in cryptography and TLS packages are early pre-alpha and unaudited. For production deployments, terminate TLS in front of Blood or connect over a private network.
+    <Aside type="caution" title="Pre-alpha TLS">
+      Blood's cryptography and TLS packages are pre-alpha and unaudited. Terminate TLS in front of Blood or connect over a private network for production workloads.
     </Aside>
   </TabItem>
 
   <TabItem label="SQLite (File)">
-    Add Blood's embedded pure-Blood SQLite driver (`bsqlite`):
-
-    ```sh
-    blood pkg add sql.sqlite --caps Clock,Fs,Stdio
-    blood pkg lock
-    ```
-
-    Open an on-disk database with `sql.sqlite.Open`. It automatically configures `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, and `PRAGMA foreign_keys = ON`, and drains/closes all connections when the `provide` block exits:
+    Install the embedded `bsqlite` driver with `blood pkg add sql.sqlite --caps Clock,Fs,Stdio` and open a file with `sql.sqlite.Open`. It enables `WAL`, `synchronous = NORMAL`, and `foreign_keys = ON`, and closes all connections on `provide` exit:
 
     ```blood
     pub fn main() fails { sql.Error } {
         provide { sql.sqlite.Open("app.db", .{ readers: 4, busy_ms: 5_000 }) } {
-            let _ = sql.migrate([
-                sql.Migration { version: 1, name: "create_notes", up: Note.create_table_sql() },
-            ])?
-
             let saved = Note.insert()
                 .values(.{ slug: "hello-sqlite", body: .Some("persisted to disk") })
                 .returning_one()?
@@ -115,11 +86,11 @@ At startup, wrap your application in a `provide { ... }` block supplying a drive
     }
     ```
 
-    Pass `.{}` for default options (`readers = 0`, `busy_ms = 5_000`, `stmt_cache = .Lru { cap: 64 }`). When `readers > 0`, read-only queries run concurrently on WAL reader connections while writes and transactions serialize through the writer.
+    Pass `.{}` for defaults (`readers = 0`, `busy_ms = 5_000`, `stmt_cache = .Lru { cap: 64 }`). With `readers > 0`, read-only queries run concurrently on WAL reader handles while writes serialize on the writer.
   </TabItem>
 
   <TabItem label="SQLite (In-Memory)">
-    For tests and local prototyping, `sql.sqlite.Memory` and `sql.sqlite.MemoryWith` require no filesystem capability (`std.sys.Clock` is auto-wired in `main`, or provided explicitly in `test` blocks):
+    `sql.sqlite.Memory` and `sql.sqlite.MemoryWith` do not require `Fs`. They require `std.sys.Clock`, which Blood provides in `main()` and which tests provide explicitly (`std.sys.Clock.Fixed` or `std.sys.Clock.Live`):
 
     ```blood
     test "in-memory bootstrap" {
@@ -141,10 +112,7 @@ At startup, wrap your application in a `provide { ... }` block supplying a drive
   </TabItem>
 
   <TabItem label="MySQL">
-    Blood does not ship a first-party `sql.mysql` driver yet. You can use `spatter.mysql` today in two ways:
-
-    1. **Implement a `sql.Db` layer** (`layer MyMysql(...): sql.Db`) over a custom or FFI MySQL client whose `dialect()` returns `sql.Dialect.Mysql` — all Spatter builders will execute through it unchanged.
-    2. **Render SQL directly via `.to_sql()?`** and execute the resulting `built.sql` + `built.params` against your client:
+    Blood does not ship a `sql.mysql` driver yet. Today you can use `spatter.mysql` by either implementing a `layer ...: sql.Db` whose `dialect()` returns `sql.Dialect.Mysql`, or calling `.to_sql()?` to pass rendered SQL and `Vec<sql.Val>` parameters to an external client:
 
     ```blood
     let c = Customer.cols()
@@ -153,18 +121,15 @@ At startup, wrap your application in a `provide { ... }` block supplying a drive
         .values(.{ email: "ada@shop.dev", credits: .Some(50) })
         .on_duplicate_key_update([spatter.set(c.credits, 100)])
         .to_sql()?
-
-    // built.sql    -> INSERT INTO `customers` (`email`, `credits`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `credits` = ?
-    // built.params -> Vec<sql.Val>
     ```
 
-    For unit tests, provide Blood's built-in `sql.Recorder(sql.Dialect.Mysql)` to assert rendered queries and feed fixture rows without a live server.
+    In unit tests, `provide { sql.Recorder(sql.Dialect.Mysql) }` verifies emitted SQL and feeds mock rows.
   </TabItem>
 </Tabs>
 
-## Bootstrapping schema migrations
+## Running migrations on startup
 
-Pair Spatter's derived DDL helpers (`T.create_table_sql()` and dialect index builders) with Blood's built-in `sql.migrate(...)` right after entering your `provide` scope:
+Inside a `provide` block, pass derived `create_table_sql()` statements to Blood's `sql.migrate`:
 
 ```blood
 let _ = sql.migrate([
@@ -173,14 +138,14 @@ let _ = sql.migrate([
 ])?
 ```
 
-See [Schema & DDL](/schema/ddl/) for programmatic indexes, foreign keys, and dialect-specific table options.
+For composite primary keys, table `CHECK` constraints, or secondary indexes, see [Programmatic DDL & Indexes](/schema/ddl/).
 
-## Composing SQL middleware layers
+## Layering `sql` middleware
 
-Because Spatter calls Blood's `sql.Db` effect, any `sql` middleware layer composes around Spatter queries with zero library glue:
+Any Blood `sql` layer wraps Spatter queries directly:
 
 ```blood
-// Guard a handler against accidental writes and N+1 query explosions
+// Refuse writes and cap query count per request
 provide { sql.ReadOnly, sql.QueryBudget(20) } {
     let users = User.select().limit(50).all()?
 }
@@ -190,8 +155,3 @@ provide { sql.SlowLog(100) } {
     let report = Order.select().order(Order.cols().created_at.desc()).all()?
 }
 ```
-
-## Next steps
-
-- Walk through a full runnable CRUD test in the [Quickstart](/getting-started/quickstart/).
-- Learn about transactions, savepoints, and `sql.Recorder` in [Transactions & Execution](/queries/execution/).

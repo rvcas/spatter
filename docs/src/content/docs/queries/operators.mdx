@@ -1,14 +1,14 @@
 ---
 title: Fluent Operators
-description: Compose type-checked predicates, aggregates, arithmetic, and ordering on Column and Expr.
+description: Type-checked predicates, aggregates, arithmetic, and ordering on Column and Expr.
 ---
 
-Every operator in Spatter is available both as a fluent method on `Column<D, T>` / `Expr<D, T>` and as a top-level `spatter.*` function.
+Operators are available as fluent methods on `Column<D, T>` and `Expr<D, T>`, with matching top-level functions in `namespace spatter` (such as `spatter.eq`, `spatter.and_all`, `spatter.and_some`, `spatter.count_all`).
 
 ## Comparisons
 
 ```blood
-// Column vs value (T must match the column's Blood type)
+// Column vs value (value type must match the column's Blood type)
 u.id.eq(42)
 u.id.ne(0)
 u.views.lt(100)
@@ -20,7 +20,7 @@ u.views.gte(10)
 u.bio.eq_some("engineer")
 u.bio.ne_some("bot")
 
-// Column vs Column (for JOIN ON and cross-column predicates)
+// Column vs Column (JOIN ON and cross-column predicates)
 t.post_id.eq_col(p.id)
 t.parent_id.eq_col_opt(p.id) // Option<T> = T
 ```
@@ -32,12 +32,12 @@ u.bio.is_null()
 u.bio.is_not_null()
 u.views.between(10, 100)
 u.views.not_between(0, 5)
-u.id.in_array([1, 2, 3])          // empty slice safely renders `1 = 0`
-u.id.not_in_array([4, 5])         // empty slice safely renders `1 = 1`
+u.id.in_array([1, 2, 3])          // empty slice renders `1 = 0`
+u.id.not_in_array([4, 5])         // empty slice renders `1 = 1`
 u.email.like("%@acme.com")
 u.email.not_like("%spam%")
-u.email.ilike("%@acme.com")       // PostgreSQL (SupportsIlike)
-u.email.not_ilike("bot%")         // PostgreSQL (SupportsIlike)
+u.email.ilike("%@acme.com")       // D: SupportsIlike (PostgreSQL)
+u.email.not_ilike("bot%")         // D: SupportsIlike (PostgreSQL)
 u.id.in_subquery(subquery)
 u.id.not_in_subquery(subquery)
 ```
@@ -49,7 +49,7 @@ let pred = u.active.eq(true)
     .and(u.views.gte(10).or(u.role.eq("admin")))
     .and(u.banned.eq(true).not())
 
-// Dynamic optional predicates (ignores .None entries)
+// Dynamic optional predicates (.None entries are skipped)
 let dynamic = spatter.and_some([
     .Some(u.active.eq(true)),
     if only_popular { .Some(u.views.gte(100)) } else { .None },
@@ -72,7 +72,7 @@ u.email.upper()                 // Expr<D, str>
 u.views.add_i64(1)              // Expr<D, i64>
 u.views.sub_i64(1)              // Expr<D, i64>
 
-// Compare computed expressions directly in HAVING
+// Compare computed expressions in HAVING
 cnt.gte(2)
 p.views.max().eq_expr(p.views.min())
 ```
@@ -82,15 +82,15 @@ p.views.max().eq_expr(p.views.min())
 ```blood
 u.views.asc()
 u.views.desc()
-u.bio.asc_nulls_last()          // PostgreSQL & SQLite (SupportsNullsOrder)
-u.bio.desc_nulls_first()        // PostgreSQL & SQLite (SupportsNullsOrder)
+u.bio.asc_nulls_last()          // D: SupportsNullsOrder (PostgreSQL, SQLite)
+u.bio.desc_nulls_first()        // D: SupportsNullsOrder (PostgreSQL, SQLite)
 cnt.desc()
 cnt.desc_nulls_last()
 ```
 
 ## PostgreSQL JSONB and regex
 
-Compile-time gated to `SupportsJsonb` and `SupportsRegex`:
+Available when `D: SupportsJsonb` or `D: SupportsRegex`:
 
 ```blood
 a.meta.jsonb_contains("{\"admin\":true}")   // @> $1::jsonb

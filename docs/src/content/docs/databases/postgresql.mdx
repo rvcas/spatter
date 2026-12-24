@@ -1,30 +1,19 @@
 ---
 title: PostgreSQL
-description: PostgreSQL dialect (spatter.pg) schema attributes, operators, and DDL.
+description: PostgreSQL dialect (spatter.pg) attributes, operators, DDL helpers, and SQL semantics.
 ---
 
-The `spatter.pg` module provides the `spatter.pg.Pg` dialect marker, `@derive(spatter.pg.Table)`, and PostgreSQL column/index DDL helpers.
+`spatter.pg` defines the `spatter.pg.Pg` dialect marker, `@derive(spatter.pg.Table)`, and PostgreSQL column/index DDL helpers.
 
-- **Quoting:** double quotes (`"app"."users"`)
-- **Placeholders:** positional `$1, $2, ...` (with automatic rebasing across subqueries, CTEs, and raw `sql"..."` fragments)
-- **Parameter limit:** 65,535 bind parameters per statement
+| Property | Value |
+|---|---|
+| Identifier quoting | `"app"."users"` |
+| Bind placeholders | Positional `$1, $2, ...` (rebased across subqueries, CTEs, and `spatter.raw`) |
+| Max bind parameters | 65,535 per statement (Blood's `sql.pg` wire limit is currently 32,767) |
+| Empty-row insert | `INSERT INTO "t" DEFAULT VALUES` |
+| Driver setup | `blood pkg add sql.pg --caps Clock,Fs,Net,Random` — see [Connecting](/getting-started/connecting/) |
 
-## Connecting
-
-Pair `spatter.pg` with Blood's `sql.pg` driver (`blood pkg add sql.pg --caps Clock,Fs,Net,Random`):
-
-```blood
-let pool = sql.pg.Pool.open_url("postgres://postgres:secret@127.0.0.1:5432/app")?
-defer pool.close()
-
-provide { sql.pg.Pooled(pool) } {
-    let users = User.select().all()?
-}
-```
-
-See [Connecting to a Database](/getting-started/connecting/) for custom `PoolConfig` sizing, PgBouncer settings, and migrations.
-
-## Table definition
+## Schema attributes
 
 ```blood
 @derive(spatter.pg.Table, Eq, Show)
@@ -42,13 +31,17 @@ pub struct User {
 }
 ```
 
-## PostgreSQL-specific features
+Struct attributes add `schema: "app"`, which qualifies table references (`"app"."users"`) and pairs with `DropOptions { cascade: true }` (`DROP TABLE ... CASCADE`). Field attributes add `serial: true` (`SMALLSERIAL` / `SERIAL` / `BIGSERIAL` based on integer width) and `identity: true` (`GENERATED ALWAYS AS IDENTITY`).
 
-- **Schemas:** `@spatter.pg.Table(schema: "app")` qualifies table references (`"app"."users"`) and `DROP TABLE ... CASCADE`.
-- **Serial & Identity:** `serial: true` (`SMALLSERIAL`/`SERIAL`/`BIGSERIAL`) or `identity: true` (`GENERATED ALWAYS AS IDENTITY`).
-- **Case-insensitive search:** `u.email.ilike("%@acme.com")` and `.not_ilike(...)`.
-- **`DISTINCT ON`:** `.distinct_on([u.email.select()])`.
-- **JSONB & regex:** `.jsonb_contains(...)`, `.jsonb_has_key(...)`, `.jsonb_field_text(...)`, `.regex_match(...)`, `.regex_imatch(...)`.
-- **Row locking:** `.for_update()`, `.for_update_nowait()`, `.for_update_skip_locked()`, `.for_share()`.
-- **Upserts & `RETURNING`:** `.on_conflict_do_nothing(...)`, `.on_conflict_do_update(...)`, `.returning_one()`, `.returning_opt()`, `.returning_rows()`.
-- **Programmatic indexes:** `spatter.pg.btree_index`, `spatter.pg.gin_index`, `spatter.pg.partial_index`, `spatter.pg.unique_index`.
+## PostgreSQL-only query features
+
+- `u.email.ilike("%@acme.com")` and `.not_ilike(...)` (`SupportsIlike`).
+- `.distinct_on([u.email.select()])` (`SupportsDistinctOn`).
+- `.jsonb_contains(...)`, `.jsonb_has_key(...)`, and `.jsonb_field_text(...)` (`SupportsJsonb`).
+- `.regex_match(...)` (`~`) and `.regex_imatch(...)` (`~*`) (`SupportsRegex`).
+- Row locking via `.for_update()`, `.for_update_nowait()`, `.for_update_skip_locked()`, and `.for_share()` (`SupportsRowLock`).
+- Upserts with `.on_conflict_do_nothing(...)` / `.on_conflict_do_update(...)`, `RETURNING` on `INSERT`/`UPDATE`/`DELETE`, `NULLS FIRST`/`LAST`, and `UPDATE ... FROM`.
+
+## Index and DDL helpers
+
+`spatter.pg` provides `btree_index`, `gin_index`, `partial_index`, and `unique_index` alongside typed column builders (`bigserial`, `varchar`, `jsonb`, `timestamptz`, `uuid`, etc.). See [Programmatic DDL & Indexes](/schema/ddl/).

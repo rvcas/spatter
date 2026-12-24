@@ -1,13 +1,9 @@
 ---
 title: Insert & Upserts
-description: Insert single rows, heterogeneous batches, default rows, and dialect-native upserts.
+description: Single-row inserts, heterogeneous batches, default rows, and dialect conflict handling.
 ---
 
-Start an `INSERT` with `User.insert()` or `spatter.insert(User.table())`.
-
-## Single-row `.{ ... }` insert
-
-Required columns must be supplied; `serial`, `identity`, `auto_increment`, `default_sql`, SQLite `INTEGER PRIMARY KEY`, and `Option<T>` columns default to `.None` and can be omitted:
+`User.insert()` (or `spatter.insert(User.table())`) accepts Blood anonymous structs matching `User.New`:
 
 ```blood
 let saved = User.insert()
@@ -15,7 +11,7 @@ let saved = User.insert()
     .returning_one()?
 ```
 
-To insert a row where every column uses its database default, pass an empty literal `.{}`:
+Non-null columns without database defaults are required; `serial`, `identity`, `auto_increment`, `default_sql`, SQLite `INTEGER PRIMARY KEY`, and `Option<T>` fields may be omitted. Pass `.{}` to insert a row using only database defaults:
 
 ```blood
 // PostgreSQL / SQLite: INSERT INTO "ticks" DEFAULT VALUES RETURNING "id", "label"
@@ -25,7 +21,7 @@ let tick = Tick.insert().values(.{}).returning_one()?
 
 ## Batch inserts
 
-`.values_many([...])` accepts a slice of `.{ ... }` literals and automatically computes the union of all provided columns:
+`.values_many([...])` computes the union of columns present across all rows in the slice:
 
 ```blood
 let rows = User.insert()
@@ -36,49 +32,42 @@ let rows = User.insert()
     .returning_rows()?
 ```
 
-- Missing nullable columns fill with `NULL`.
-- Missing non-null columns with database defaults fill with `DEFAULT` on PostgreSQL and MySQL. On SQLite (which forbids `DEFAULT` inside `VALUES`), a heterogeneous batch that requires `DEFAULT` fails cleanly with `sql.Error.Usage`.
+Missing nullable columns bind `NULL`. Missing non-null defaulted columns emit `DEFAULT` on PostgreSQL and MySQL; on SQLite (which forbids `DEFAULT` inside `VALUES`), a heterogeneous batch that requires `DEFAULT` returns `sql.Error.Usage`.
 
 ## Conflict handling and upserts
-
-Conflict clauses are compile-time gated to each dialect's capabilities:
 
 <Tabs>
   <TabItem label="PostgreSQL / SQLite">
     ```blood
     let u = User.cols()
 
-    // ON CONFLICT DO NOTHING
     let _ = User.insert()
         .values(.{ email: "ada@acme.com" })
         .on_conflict_do_nothing(["email"])
         .exec()?
 
-    // ON CONFLICT DO UPDATE with EXCLUDED
     let upserted = User.insert()
         .values(.{ email: "ada@acme.com", bio: .Some("updated") })
         .on_conflict_do_update(["email"], [spatter.set_excluded(u.bio)])
         .returning_one()?
     ```
 
-    SQLite also supports `.or_ignore()` (`INSERT OR IGNORE INTO`) and `.or_replace()` (`INSERT OR REPLACE INTO`).
+    SQLite also provides `.or_ignore()` (`INSERT OR IGNORE INTO`) and `.or_replace()` (`INSERT OR REPLACE INTO`).
   </TabItem>
   <TabItem label="MySQL">
     ```blood
-    let c = Customer.cols()
+    let u = User.cols()
 
-    // INSERT IGNORE INTO
-    let _ = Customer.insert()
+    let _ = User.insert()
         .ignore()
-        .values(.{ email: "ada@shop.dev" })
+        .values(.{ email: "ada@acme.com" })
         .exec()?
 
-    // ON DUPLICATE KEY UPDATE with VALUES(...)
-    let _ = Customer.insert()
-        .values(.{ email: "ada@shop.dev", note: .Some("vip") })
+    let _ = User.insert()
+        .values(.{ email: "ada@acme.com", bio: .Some("vip") })
         .on_duplicate_key_update([
-            spatter.set_values(c.note),
-            spatter.set(c.credits, 100),
+            spatter.set_values(u.bio),
+            spatter.set(u.views, 100),
         ])
         .exec()?
     ```
@@ -87,8 +76,10 @@ Conflict clauses are compile-time gated to each dialect's capabilities:
 
 ## Execution methods
 
-- `.exec()?` → `i64` affected row count (all dialects)
-- `.returning_one()?` → `T` (`SupportsReturning`: PostgreSQL, SQLite)
-- `.returning_opt()?` → `Option<T>` (`SupportsReturning`)
-- `.returning_rows()?` → `Vec<T>` (`SupportsReturning`)
-- `.returning_all()` / `.returning_cols([...])` — attach explicit `RETURNING` before `.to_sql()?`
+| Method | Return type | Notes |
+|---|---|---|
+| `.exec()?` | `i64` | Affected row count (all dialects) |
+| `.returning_one()?` | `T` | Requires `SupportsReturning` (PostgreSQL, SQLite) |
+| `.returning_opt()?` | `Option<T>` | Requires `SupportsReturning` |
+| `.returning_rows()?` | `Vec<T>` | Requires `SupportsReturning` |
+| `.returning_all()` / `.returning_cols([...])` | `Insert` | Attaches explicit `RETURNING` before `.to_sql()?` or `.to_query()` |

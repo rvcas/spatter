@@ -13,129 +13,84 @@ const dialects = [
   {
     id: "pg",
     label: "PostgreSQL",
-    meta: '$1, $2 · "ident" · RETURNING *',
-    highlights: ["Schemas", "RETURNING", "ON CONFLICT", "DISTINCT ON", "ILIKE", "JSONB", "FOR UPDATE"],
+    derive: "spatter.pg.Table",
+    placeholders: "$1, $2",
+    quoting: '"ident"',
+    upsert: "ON CONFLICT · RETURNING",
+    meta: '$1, $2 · "ident" · RETURNING',
     href: href("/databases/postgresql/"),
   },
   {
     id: "mysql",
     label: "MySQL",
+    derive: "spatter.mysql.Table",
+    placeholders: "?",
+    quoting: "`ident`",
+    upsert: "ON DUPLICATE KEY · INSERT IGNORE",
     meta: "? · `ident` · ON DUPLICATE KEY",
-    highlights: ["Backticks", "INSERT IGNORE", "ON DUPLICATE KEY UPDATE", "InnoDB FKs", "FOR UPDATE"],
     href: href("/databases/mysql/"),
   },
   {
     id: "sqlite",
     label: "SQLite",
-    meta: '? · "ident" · STRICT + In-Memory',
-    highlights: ["STRICT", "WITHOUT ROWID", "RETURNING", "ON CONFLICT", "OR IGNORE/REPLACE", "sql.sqlite.Memory"],
-    href: href("/databases/sqlite/"),
-  },
-] as const;
-
-const pillars = [
-  {
-    num: "01",
-    title: "One query core, three dialects",
-    body: "Write select, insert, update, and delete queries in a single dialect-generic API. Only the @derive macro on your table struct changes between PostgreSQL, MySQL, and SQLite.",
-  },
-  {
-    num: "02",
-    title: "Compile-time capability gating",
-    body: "Dialect-only clauses like DISTINCT ON, ILIKE, ON CONFLICT, and RETURNING are gated by marker traits. Invalid SQL for your target database fails to compile instead of failing at runtime.",
-  },
-  {
-    num: "03",
-    title: "Typed .{ ... } inserts, patches & projections",
-    body: "Pass Blood anonymous structs directly to values() and set() with optional defaults, and shape narrow query outputs with @derive(spatter.Projection) and first_as() / all_as().",
-  },
-  {
-    num: "04",
-    title: "Zero-setup testing over Blood's sql service",
-    body: "Spatter compiles straight down to Blood's sql effect. Run full integration tests against sql.sqlite.Memory or verify exact SQL and bound parameters with sql.Recorder.",
-  },
-] as const;
-
-const databaseCards = [
-  {
-    name: "PostgreSQL",
-    derive: "spatter.pg.Table",
-    summary: "Dollar-indexed placeholders, schemas, RETURNING, ON CONFLICT upserts, DISTINCT ON, ILIKE, regex, JSONB, and row locks.",
-    href: href("/databases/postgresql/"),
-  },
-  {
-    name: "MySQL",
-    derive: "spatter.mysql.Table",
-    summary: "Backtick quoting, positional ? parameters, INSERT IGNORE, ON DUPLICATE KEY UPDATE, InnoDB foreign keys, and row locks.",
-    href: href("/databases/mysql/"),
-  },
-  {
-    name: "SQLite",
     derive: "spatter.sqlite.Table",
-    summary: "SQLite 3.35+ STRICT tables, WITHOUT ROWID, AUTOINCREMENT, RETURNING, ON CONFLICT, INSERT OR IGNORE/REPLACE, and in-memory testing.",
+    placeholders: "?",
+    quoting: '"ident"',
+    upsert: "ON CONFLICT · OR REPLACE · RETURNING",
+    meta: '? · "ident" · STRICT · RETURNING',
     href: href("/databases/sqlite/"),
   },
 ] as const;
 ---
 
-<div class="sp-landing relative overflow-x-clip">
-  {/* Subtle warm crimson horizon wash — atmospheric depth without grid clutter */}
-  <div class="sp-hero-wash pointer-events-none absolute inset-x-0 top-0 h-[30rem]" aria-hidden="true"></div>
-
+<div class="sp-landing">
   {/* ---- Hero ---- */}
-  <section class="relative mx-auto max-w-[72rem] px-4 md:px-8 pt-14 pb-12 md:pt-22 md:pb-16">
+  <section class="mx-auto max-w-[72rem] px-4 md:px-8 pt-14 pb-10 md:pt-20 md:pb-12">
     <div class="max-w-3xl">
-      <p class="font-mono text-xs uppercase tracking-[0.16em] text-muted-foreground mb-5 flex items-center gap-2.5">
-        <span class="inline-block h-px w-4 bg-primary" aria-hidden="true"></span>
-        <span>Blood Lang · SQL Query Builder</span>
-      </p>
-
-      <h1 class="text-foreground font-semibold tracking-[-0.038em] leading-[1.03] text-[2.5rem] sm:text-[3.25rem] md:text-[3.85rem] mb-5">
+      <h1 class="text-foreground font-semibold tracking-[-0.035em] leading-[1.05] text-[2.4rem] sm:text-[3.2rem] md:text-[3.6rem] mb-4">
         Typed SQL for Blood.
       </h1>
 
-      <p class="text-base sm:text-lg leading-relaxed text-muted-foreground max-w-2xl mb-8">
-        Define tables once with a dialect derive, then write queries in one dialect-generic API — with typed columns, <code class="font-mono text-[0.92em] text-foreground/90 bg-muted px-1.5 py-0.5 rounded-sm border border-border">.{`{ ... }`}</code> inserts and patches, projections, and compile-time dialect checks.
+      <p class="text-base sm:text-lg leading-relaxed text-muted-foreground max-w-2xl mb-7">
+        Derive table schemas for PostgreSQL, MySQL, or SQLite and write queries against Blood's <code class="font-mono text-[0.9em] text-foreground/90 bg-muted px-1.5 py-0.5 rounded-sm border border-border">sql.Db</code> service with typed columns, <code class="font-mono text-[0.9em] text-foreground/90 bg-muted px-1.5 py-0.5 rounded-sm border border-border">.{`{ ... }`}</code> inserts and patches, and typed projections.
       </p>
 
-      <div class="flex flex-wrap items-center gap-3">
+      <div class="flex flex-wrap items-center gap-3 mb-5">
         <a
-          href={href("/getting-started/quickstart/")}
-          class="inline-flex items-center gap-2 h-10 px-4 rounded-lg bg-primary text-primary-foreground text-sm font-medium no-underline transition-colors hover:bg-primary-hover"
+          href={href("/getting-started/installation/")}
+          class="inline-flex items-center gap-2 h-9 px-4 rounded-md bg-primary text-primary-foreground text-sm font-medium no-underline transition-colors hover:bg-primary-hover"
         >
           <span>Get Started</span>
           <Icon name="ph:arrow-right" class="w-4 h-4" />
         </a>
 
         <a
-          href={href("/getting-started/installation/")}
-          class="inline-flex items-center gap-2 h-10 px-4 rounded-lg border border-border bg-card text-foreground text-sm font-medium no-underline transition-colors hover:bg-accent hover:border-border-strong"
+          href={href("/getting-started/quickstart/")}
+          class="inline-flex items-center h-9 px-3.5 rounded-md border border-border bg-card text-foreground text-sm font-medium no-underline transition-colors hover:bg-accent hover:border-border-strong"
         >
-          <span>Read the Docs</span>
+          Quickstart
         </a>
+      </div>
 
-        <div class="flex items-center gap-2 h-10 max-w-full rounded-lg border border-border bg-card ps-3.5 pe-1.5 font-mono text-xs text-muted-foreground">
-          <span class="text-primary select-none" aria-hidden="true">$</span>
-          <code class="truncate text-foreground/90 select-all">blood pkg add github:rvcas/spatter</code>
-          <button
-            type="button"
-            data-sp-copy={installCmd}
-            aria-label="Copy install command"
-            title="Copy full install command"
-            class="inline-flex items-center justify-center h-7 px-2 rounded-md text-muted-foreground hover:text-foreground hover:bg-accent transition-colors cursor-pointer shrink-0"
-          >
-            <span data-sp-copy-label class="font-sans text-[0.75rem] font-medium">Copy</span>
-          </button>
-        </div>
+      <div class="inline-flex items-center gap-2 max-w-full rounded-md border border-border bg-card ps-3.5 pe-1.5 py-1.5 font-mono text-xs text-muted-foreground">
+        <span class="text-primary select-none" aria-hidden="true">$</span>
+        <code class="overflow-x-auto whitespace-nowrap text-foreground/90 select-all">{installCmd}</code>
+        <button
+          type="button"
+          data-sp-copy={installCmd}
+          aria-label="Copy install command"
+          class="inline-flex items-center justify-center h-6 px-2 rounded text-muted-foreground hover:text-foreground hover:bg-accent transition-colors cursor-pointer shrink-0"
+        >
+          <span data-sp-copy-label class="font-sans text-xs font-medium">Copy</span>
+        </button>
       </div>
     </div>
   </section>
 
   {/* ---- Interactive Dialect Showcase ---- */}
-  <section aria-label="Dialect comparison" class="relative mx-auto max-w-[72rem] px-4 md:px-8 pb-20 md:pb-28">
-    <div data-sp-showcase class="rounded-lg border border-border bg-card shadow-sm overflow-hidden">
-      {/* Top chrome bar with dialect switcher */}
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/60 px-3 sm:px-4">
+  <section aria-label="Dialect comparison" class="mx-auto max-w-[72rem] px-4 md:px-8 pb-16 md:pb-20">
+    <div data-sp-showcase class="rounded-md border border-border bg-card overflow-hidden">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-muted/40 px-3 sm:px-4">
         <div role="tablist" aria-label="SQL dialect" class="flex items-center gap-1 -mb-px">
           {dialects.map((d, i) => (
             <button
@@ -147,6 +102,8 @@ const databaseCards = [
               tabindex={i === 0 ? "0" : "-1"}
               data-sp-tab={d.id}
               data-sp-meta={d.meta}
+              data-sp-guide={d.href}
+              data-sp-label={d.label}
               class:list={[
                 "relative px-3 py-2.5 font-mono text-xs font-medium tracking-tight transition-colors cursor-pointer border-b-2",
                 i === 0
@@ -159,12 +116,19 @@ const databaseCards = [
           ))}
         </div>
 
-        <span data-sp-meta-display class="hidden sm:inline font-mono text-[0.72rem] text-muted-foreground">
-          {dialects[0].meta}
-        </span>
+        <div class="hidden sm:flex items-center gap-4 font-mono text-xs text-muted-foreground">
+          <span data-sp-meta-display>{dialects[0].meta}</span>
+          <a
+            href={dialects[0].href}
+            data-sp-guide-link
+            class="inline-flex items-center gap-1 text-foreground hover:text-brand no-underline transition-colors"
+          >
+            <span data-sp-guide-label>{dialects[0].label} docs</span>
+            <Icon name="ph:arrow-right" class="w-3.5 h-3.5" />
+          </a>
+        </div>
       </div>
 
-      {/* Panels */}
       {dialects.map((d, i) => (
         <div
           id={`sp-panel-${d.id}`}
@@ -175,9 +139,8 @@ const databaseCards = [
         >
           <div class="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-border">
             <div class="min-w-0 flex flex-col">
-              <div class="flex items-center justify-between px-4 py-2 border-b border-border bg-muted/30 font-mono text-[0.72rem] text-muted-foreground">
-                <span>schema_and_query.blood</span>
-                <span class="uppercase tracking-wider text-[0.65rem]">Blood</span>
+              <div class="px-4 py-1.5 border-b border-border font-mono text-[0.7rem] uppercase tracking-wider text-muted-foreground">
+                Blood
               </div>
               <div class="sp-code-pane flex-1 overflow-x-auto">
                 {d.id === "pg" && <slot name="pg-blood" />}
@@ -186,10 +149,9 @@ const databaseCards = [
               </div>
             </div>
 
-            <div class="min-w-0 flex flex-col bg-background/40">
-              <div class="flex items-center justify-between px-4 py-2 border-b border-border bg-muted/30 font-mono text-[0.72rem] text-muted-foreground">
-                <span>emitted.sql</span>
-                <span class="uppercase tracking-wider text-[0.65rem] text-brand">{d.label}</span>
+            <div class="min-w-0 flex flex-col bg-background/35">
+              <div class="px-4 py-1.5 border-b border-border font-mono text-[0.7rem] uppercase tracking-wider text-muted-foreground">
+                SQL ({d.label})
               </div>
               <div class="sp-code-pane flex-1 overflow-x-auto">
                 {d.id === "pg" && <slot name="pg-sql" />}
@@ -198,104 +160,69 @@ const databaseCards = [
               </div>
             </div>
           </div>
-
-          <div class="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-muted/40 px-4 py-2.5 text-xs">
-            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[0.72rem] text-muted-foreground">
-              {d.highlights.map((h) => (
-                <span class="inline-flex items-center gap-1.5">
-                  <span class="h-1 w-1 rounded-full bg-primary/80" aria-hidden="true"></span>
-                  <span>{h}</span>
-                </span>
-              ))}
-            </div>
-            <a
-              href={d.href}
-              class="inline-flex items-center gap-1 font-mono text-[0.72rem] font-medium text-foreground hover:text-brand no-underline transition-colors shrink-0"
-            >
-              <span>{d.label} guide</span>
-              <Icon name="ph:arrow-right" class="w-3.5 h-3.5" />
-            </a>
-          </div>
         </div>
       ))}
     </div>
   </section>
 
-  {/* ---- Core Pillars ---- */}
-  <section class="mx-auto max-w-[72rem] px-4 md:px-8 pb-20 md:pb-28">
-    <div class="mb-8">
-      <p class="font-mono text-xs uppercase tracking-[0.14em] text-muted-foreground mb-2">Design</p>
-      <h2 class="text-2xl sm:text-3xl font-semibold tracking-[-0.025em] text-foreground">
-        Built around Blood's type system and effects.
-      </h2>
-    </div>
-
-    <div class="grid grid-cols-1 md:grid-cols-2 gap-px rounded-lg border border-border bg-border overflow-hidden">
-      {pillars.map((p) => (
-        <div class="bg-card p-6 sm:p-8 flex flex-col gap-3">
-          <span class="font-mono text-xs font-medium text-brand tracking-wider">{p.num}</span>
-          <h3 class="text-base sm:text-lg font-semibold tracking-[-0.015em] text-foreground m-0">
-            {p.title}
-          </h3>
-          <p class="text-sm leading-relaxed text-muted-foreground m-0">
-            {p.body}
-          </p>
-        </div>
-      ))}
-    </div>
-  </section>
-
-  {/* ---- Supported Databases ---- */}
+  {/* ---- Dialect Summary Table ---- */}
   <section class="mx-auto max-w-[72rem] px-4 md:px-8 pb-20">
-    <div class="flex flex-wrap items-end justify-between gap-4 mb-8">
-      <div>
-        <p class="font-mono text-xs uppercase tracking-[0.14em] text-muted-foreground mb-2">Dialects</p>
-        <h2 class="text-2xl sm:text-3xl font-semibold tracking-[-0.025em] text-foreground">
-          Three databases, one mental model.
-        </h2>
-      </div>
+    <div class="flex flex-wrap items-baseline justify-between gap-3 mb-4">
+      <h2 class="text-lg font-semibold tracking-[-0.02em] text-foreground m-0">Supported dialects</h2>
       <a
         href={href("/databases/capabilities/")}
-        class="inline-flex items-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground no-underline transition-colors"
+        class="inline-flex items-center gap-1 text-xs font-mono text-muted-foreground hover:text-foreground no-underline transition-colors"
       >
-        <span>Capability matrix</span>
-        <Icon name="ph:arrow-right" class="w-4 h-4" />
+        <span>Full capability matrix</span>
+        <Icon name="ph:arrow-right" class="w-3.5 h-3.5" />
       </a>
     </div>
 
-    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-      {databaseCards.map((db) => (
-        <a
-          href={db.href}
-          class="group rounded-lg border border-border bg-card p-6 no-underline transition-colors hover:border-border-strong hover:bg-accent/40 flex flex-col justify-between gap-5"
-        >
-          <div class="space-y-2.5">
-            <div class="flex items-center justify-between gap-2">
-              <h3 class="text-base font-semibold text-foreground m-0">{db.name}</h3>
-              <Icon name="ph:arrow-up-right" class="w-4 h-4 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-foreground" />
-            </div>
-            <p class="font-mono text-xs text-brand m-0">@derive({db.derive})</p>
-            <p class="text-sm leading-relaxed text-muted-foreground m-0">{db.summary}</p>
-          </div>
-        </a>
-      ))}
+    <div class="overflow-x-auto rounded-md border border-border bg-card">
+      <table class="w-full border-collapse text-left text-sm">
+        <thead>
+          <tr class="border-b border-border bg-muted/40 font-mono text-[0.72rem] uppercase tracking-wider text-muted-foreground">
+            <th class="py-2.5 px-4 font-medium">Dialect</th>
+            <th class="py-2.5 px-4 font-medium">Derive</th>
+            <th class="py-2.5 px-4 font-medium">Params</th>
+            <th class="py-2.5 px-4 font-medium">Quoting</th>
+            <th class="py-2.5 px-4 font-medium">Conflict / Returning</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-border">
+          {dialects.map((d) => (
+            <tr class="hover:bg-accent/35 transition-colors">
+              <td class="py-3 px-4 font-medium text-foreground whitespace-nowrap">
+                <a href={d.href} class="text-foreground hover:text-brand no-underline transition-colors">
+                  {d.label}
+                </a>
+              </td>
+              <td class="py-3 px-4 font-mono text-xs text-brand whitespace-nowrap">@derive({d.derive})</td>
+              <td class="py-3 px-4 font-mono text-xs text-muted-foreground whitespace-nowrap">{d.placeholders}</td>
+              <td class="py-3 px-4 font-mono text-xs text-muted-foreground whitespace-nowrap">{d.quoting}</td>
+              <td class="py-3 px-4 font-mono text-xs text-muted-foreground whitespace-nowrap">{d.upsert}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   </section>
 
   {/* ---- Footer ---- */}
   <footer class="border-t border-border">
-    <div class="mx-auto max-w-[72rem] px-4 md:px-8 py-10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6 text-xs text-muted-foreground">
+    <div class="mx-auto max-w-[72rem] px-4 md:px-8 py-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-xs text-muted-foreground">
       <div class="flex items-center gap-2.5">
         <Logo class="h-5 w-5 text-brand shrink-0" />
         <span class="font-mono font-semibold tracking-[0.1em] uppercase text-foreground">SPATTER</span>
         <span class="text-border-strong" aria-hidden="true">·</span>
         <span>
-          Typed SQL for <a href="https://blood-lang.org" target="_blank" rel="noopener" class="text-muted-foreground hover:text-foreground underline underline-offset-4">Blood</a>
+          Built for <a href="https://blood-lang.org" target="_blank" rel="noopener" class="text-muted-foreground hover:text-foreground underline underline-offset-4">Blood</a>
         </span>
       </div>
 
       <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
         <a href={href("/getting-started/installation/")} class="text-muted-foreground hover:text-foreground no-underline transition-colors">Docs</a>
+        <a href={href("/schema/tables/")} class="text-muted-foreground hover:text-foreground no-underline transition-colors">Schema</a>
         <a href={href("/queries/select/")} class="text-muted-foreground hover:text-foreground no-underline transition-colors">Queries</a>
         <a href={href("/databases/capabilities/")} class="text-muted-foreground hover:text-foreground no-underline transition-colors">Capabilities</a>
         {config.github && (
@@ -308,7 +235,7 @@ const databaseCards = [
           class="font-mono text-muted-foreground hover:text-foreground transition-colors cursor-pointer bg-transparent border-0 p-0"
           title={`Copy MCP endpoint (${mcpUrl})`}
         >
-          <span data-sp-copy-label>Copy MCP URL</span>
+          <span data-sp-copy-label>MCP</span>
         </button>
       </div>
     </div>
@@ -316,15 +243,6 @@ const databaseCards = [
 </div>
 
 <style>
-  .sp-hero-wash {
-    background: radial-gradient(
-      ellipse 60% 55% at 18% 0%,
-      color-mix(in oklch, var(--nb-primary) 9%, transparent) 0%,
-      transparent 72%
-    );
-  }
-
-  /* Strip redundant outer figure margins/borders inside the split showcase panes */
   .sp-code-pane :global(.nb-code-figure) {
     margin: 0;
     border: 0;
@@ -358,6 +276,8 @@ const databaseCards = [
     const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-sp-tab]"));
     const panels = Array.from(root.querySelectorAll<HTMLElement>("[data-sp-panel]"));
     const metaEl = root.querySelector<HTMLElement>("[data-sp-meta-display]");
+    const guideLink = root.querySelector<HTMLAnchorElement>("[data-sp-guide-link]");
+    const guideLabel = root.querySelector<HTMLElement>("[data-sp-guide-label]");
 
     const activate = (id: string) => {
       for (const tab of tabs) {
@@ -368,8 +288,10 @@ const databaseCards = [
         tab.classList.toggle("text-foreground", active);
         tab.classList.toggle("border-transparent", !active);
         tab.classList.toggle("text-muted-foreground", !active);
-        if (active && metaEl && tab.dataset.spMeta) {
-          metaEl.textContent = tab.dataset.spMeta;
+        if (active) {
+          if (metaEl && tab.dataset.spMeta) metaEl.textContent = tab.dataset.spMeta;
+          if (guideLink && tab.dataset.spGuide) guideLink.href = tab.dataset.spGuide;
+          if (guideLabel && tab.dataset.spLabel) guideLabel.textContent = `${tab.dataset.spLabel} docs`;
         }
       }
       for (const panel of panels) {

@@ -3,47 +3,36 @@ title: Installation
 description: Add Spatter and a Blood SQL driver to your package.
 ---
 
-Spatter is distributed as a Blood package with only a single production dependency (`sql` with the `Clock` capability).
+Spatter depends only on Blood's `sql` package (`Clock` capability). Add it to your project and lock dependencies:
 
-## Add Spatter
+```sh
+blood pkg add github:rvcas/spatter --branch main --caps Clock
+blood pkg lock
+```
 
-<Steps>
-  <Step title="Add the package">
+Then install the SQL driver matching your target database:
+
+<Tabs>
+  <TabItem label="PostgreSQL">
     ```sh
-    blood pkg add github:rvcas/spatter --branch main --caps Clock
-    ```
-  </Step>
-  <Step title="Lock dependencies">
-    ```sh
+    blood pkg add sql.pg --caps Clock,Fs,Net,Random
     blood pkg lock
     ```
-  </Step>
-  <Step title="Add a database driver">
-    Install the Blood `sql` driver that matches your database:
+  </TabItem>
+  <TabItem label="SQLite">
+    ```sh
+    blood pkg add sql.sqlite --caps Clock,Fs,Stdio
+    blood pkg lock
+    ```
+  </TabItem>
+  <TabItem label="Unit tests only">
+    You do not need a database driver for unit tests. Blood's `sql.Recorder(sql.Dialect.Postgres | .Mysql | .Sqlite)` mocks query execution and records emitted SQL directly.
+  </TabItem>
+</Tabs>
 
-    <Tabs>
-      <TabItem label="PostgreSQL">
-        ```sh
-        blood pkg add sql.pg --caps Clock,Fs,Net,Random
-        blood pkg lock
-        ```
-      </TabItem>
-      <TabItem label="SQLite">
-        ```sh
-        blood pkg add sql.sqlite --caps Clock,Fs,Stdio
-        blood pkg lock
-        ```
-      </TabItem>
-      <TabItem label="Testing only (no DB)">
-        Spatter works out of the box with Blood's built-in `sql.Recorder(sql.Dialect.Postgres | .Mysql | .Sqlite)` service for unit tests without installing a database driver.
-      </TabItem>
-    </Tabs>
-  </Step>
-</Steps>
+## `package.blood`
 
-## Package manifest
-
-After running `blood pkg add`, your `package.blood` includes:
+After locking, your manifest includes:
 
 ```blood
 deps: [
@@ -56,11 +45,4 @@ deps: [
 ]
 ```
 
-<Aside type="tip" title="In-memory SQLite tests">
-  You can add `sql.sqlite` under `test_deps` instead of `deps` so your production binary stays free of filesystem capabilities while your test suite runs real SQL queries against `sql.sqlite.Memory`.
-</Aside>
-
-## Next steps
-
-- Wire up your database pool or SQLite file in [Connecting to a Database](/getting-started/connecting/).
-- Run a complete CRUD example in the [Quickstart](/getting-started/quickstart/).
+To run live SQLite integration tests without granting `Fs` to your production binary, place `sql.sqlite` in `test_deps` instead of `deps` and use `sql.sqlite.Memory` in tests.

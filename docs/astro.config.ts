@@ -19,7 +19,7 @@ const bloodLanguage = {
 const nimbusConfig = defineNimbusConfig({
   site: "https://spatter.rvcas.dev",
   title: "Spatter",
-  description: "Drizzle-like typed SQL query builder and schema toolkit for Blood.",
+  description: "Typed SQL query builder for Blood.",
   locale: "en",
   homeLabel: "Docs",
   github: "https://github.com/rvcas/spatter",

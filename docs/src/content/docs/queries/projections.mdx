@@ -1,9 +1,9 @@
 ---
 title: Typed Projections
-description: Build compile-time checked custom SELECT DTOs with @derive(spatter.Projection).
+description: Map custom SELECT shapes and aggregates into Blood structs with @derive(spatter.Projection).
 ---
 
-When a query returns a subset of columns, joined fields, or aggregates, annotate a DTO struct with `@derive(spatter.Projection)`.
+When a query returns a subset of columns, joined fields, or aggregates, derive `spatter.Projection` on a result struct:
 
 ```blood
 @derive(spatter.Projection, Eq, Show)
@@ -14,8 +14,6 @@ pub struct PostSummary {
     pub total_views: i64,
 }
 ```
-
-## Selecting into a projection
 
 Call `{Dto}.select(.{ ... }).from(Table.table())` (or `spatter.select_from(Table.table(), {Dto}.select(.{ ... }))`), lifting each column or expression with `.pick()`:
 
@@ -38,17 +36,13 @@ let summaries: Vec<PostSummary> = PostSummary.select(.{
     .all()?
 ```
 
-What `@derive(spatter.Projection)` handles automatically:
+The macro enforces that every field on `PostSummary` is supplied with a matching Blood type, renders each expression with `AS "<col>"` (using the field name or `@spatter.Projection(column: "...")`), and generates `impl sql.Row for PostSummary` so `.all()?`, `.one()?`, `.opt()?`, and `.first()?` decode directly into `PostSummary`.
 
-- **Completeness:** every field in `PostSummary` is required inside `.{ ... }`.
-- **Type checking:** passing a `Column<D, i64>` into a `str` field fails at compile time.
-- **Automatic aliasing:** each expression is rendered with `AS "<col>"` matching the struct field name (or `@spatter.Projection(column: "...")`).
-- **Row decoding:** emits `impl sql.Row for PostSummary` automatically, so `.all()?`, `.one()?`, `.opt()?`, and `.first()?` decode directly into `PostSummary`.
-- **Dialect agnostic:** one `@derive(spatter.Projection)` struct works across PostgreSQL, MySQL, and SQLite. Mixing columns from a different dialect fails cleanly with `sql.Error.Usage`.
+A single `@derive(spatter.Projection)` struct works across PostgreSQL, MySQL, and SQLite. Passing columns from mismatched dialects returns `sql.Error.Usage`.
 
-## Ad-hoc `select_cols`
+## Manual projections (`select_cols`)
 
-If you already have a `@derive(sql.Row)` struct and prefer manual projections, use `spatter.select_cols(...)` with `.all_as()`, `.one_as()`, `.opt_as()`, or `.first_as()`:
+If you already have a `@derive(sql.Row)` struct and want explicit `SelectItem` lists, use `spatter.select_cols(...)` with `.all_as()`, `.one_as()`, `.opt_as()`, or `.first_as()`:
 
 ```blood
 let row: Option<PostSummary> = spatter.select_cols(

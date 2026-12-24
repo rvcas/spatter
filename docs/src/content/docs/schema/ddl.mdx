@@ -1,25 +1,30 @@
 ---
 title: Programmatic DDL & Indexes
-description: Build composite primary keys, table constraints, and indexes programmatically.
+description: Build composite primary keys, table CHECK constraints, and secondary indexes with SchemaTable.
 ---
 
-When you need composite primary keys, named table `CHECK` constraints, or secondary and partial indexes beyond what `@derive` covers, build a `spatter.SchemaTable` with your dialect's column helpers.
+When a schema needs composite primary keys, table-level `CHECK` constraints, or secondary and partial indexes beyond `@derive`, construct a `spatter.SchemaTable` with your dialect's builders.
 
 <Tabs>
   <TabItem label="PostgreSQL">
     ```blood
-    let posts = spatter.pg.schema_table("blog", "posts", [
-        spatter.pg.bigserial("id").primary_key(),
-        spatter.pg.bigint("author_id").not_null().references_with("users", "id", .Some(.Cascade), .None),
-        spatter.pg.varchar("slug", 200).not_null().unique(),
+    let memberships = spatter.pg.schema_table("app", "memberships", [
+        spatter.pg.bigint("org_id").not_null().references_with("orgs", "id", .Some(.Cascade), .None),
+        spatter.pg.bigint("user_id").not_null().references_with("users", "id", .Some(.Cascade), .None),
+        spatter.pg.text("role").not_null().default_sql("'member'"),
         spatter.pg.jsonb("meta").not_null().default_sql("'{}'::jsonb"),
-        spatter.pg.timestamptz("created_at").not_null().default_sql("now()"),
     ])
-    let posts = spatter.pg.with_index(
-        move posts,
-        spatter.pg.gin_index("idx_posts_meta", "posts", ["meta"]),
+    let memberships = spatter.pg.with_primary_key(move memberships, ["org_id", "user_id"])
+    let memberships = spatter.pg.with_check(
+        move memberships,
+        .Some("chk_role"),
+        "role IN ('owner', 'admin', 'member')",
     )
-    let stmts = spatter.pg.table_ddl_statements(posts, true)?
+    let memberships = spatter.pg.with_index(
+        move memberships,
+        spatter.pg.gin_index("idx_memberships_meta", "memberships", ["meta"]),
+    )
+    let stmts = spatter.pg.table_ddl_statements(memberships, true)?
     ```
   </TabItem>
   <TabItem label="MySQL">
@@ -30,8 +35,9 @@ When you need composite primary keys, named table `CHECK` constraints, or second
         spatter.mysql.decimal("price", 10, 2).not_null().default_sql("0.00"),
         spatter.mysql.mysql_enum("status", ["draft", "live", "archived"]).not_null(),
         spatter.mysql.timestamp("updated_at").not_null().default_sql("CURRENT_TIMESTAMP").on_update_now(),
-        spatter.mysql.bigint("owner_id").unsigned().not_null().references_with("customers", "id", .Some(.Cascade), .None),
+        spatter.mysql.bigint("owner_id").unsigned().not_null().references_with("users", "id", .Some(.Cascade), .None),
     ])
+    let products = spatter.mysql.with_check(move products, .Some("chk_price"), "price >= 0")
     let products = spatter.mysql.with_engine(move products, "InnoDB")
     let products = spatter.mysql.with_charset(move products, "utf8mb4")
     let stmts = spatter.mysql.table_ddl_statements(products, true)?
@@ -64,6 +70,6 @@ let drop_idx = spatter.sqlite.drop_index_sql("idx_active_sessions")?
 // DROP INDEX IF EXISTS "idx_active_sessions"
 ```
 
-<Aside type="note" title="Identifier validation">
-  Every table, schema, column, constraint, and index name is validated against SQL identifier rules before rendering. Invalid identifiers fail with `sql.Error.Usage`.
-</Aside>
+## Identifier validation
+
+Table, schema, column, constraint, and index names must match `^[A-Za-z_][A-Za-z0-9_]{0,127}$` (`MAX_IDENT_LEN = 128`). Invalid names fail with `sql.Error.Usage` before rendering.

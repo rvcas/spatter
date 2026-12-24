@@ -1,27 +1,19 @@
 ---
 title: SQLite
-description: SQLite 3.35+ dialect (spatter.sqlite) schema attributes, STRICT tables, and upserts.
+description: SQLite 3.35+ dialect (spatter.sqlite) STRICT tables, upserts, and SQLite-specific limits.
 ---
 
-The `spatter.sqlite` module targets SQLite 3.35+ and pairs directly with Blood's embedded `sql.sqlite` driver (`sql.sqlite.Memory` and on-disk SQLite files).
+`spatter.sqlite` targets SQLite 3.35+ and pairs with Blood's embedded `sql.sqlite` driver (`sql.sqlite.Open` for WAL files and `sql.sqlite.Memory` for tests).
 
-- **Quoting:** double quotes (`"notes"`)
-- **Placeholders:** `?`
-- **Parameter limit:** 32,766 bind parameters per statement
+| Property | Value |
+|---|---|
+| Identifier quoting | `"notes"` |
+| Bind placeholders | `?` |
+| Max bind parameters | 32,766 per statement |
+| Empty-row insert | `INSERT INTO "t" DEFAULT VALUES` |
+| Driver setup | `blood pkg add sql.sqlite --caps Clock,Fs,Stdio` — see [Connecting](/getting-started/connecting/) |
 
-## Connecting
-
-Pair `spatter.sqlite` with Blood's embedded `sql.sqlite` driver (`blood pkg add sql.sqlite --caps Clock,Fs,Stdio`):
-
-```blood
-provide { sql.sqlite.Open("app.db", .{ readers: 4, busy_ms: 5_000 }) } {
-    let notes = Note.select().all()?
-}
-```
-
-For zero-filesystem tests, swap `sql.sqlite.Open` for `sql.sqlite.Memory` or `sql.sqlite.MemoryWith`. See [Connecting to a Database](/getting-started/connecting/) for details.
-
-## Table definition
+## Schema attributes
 
 ```blood
 @derive(spatter.sqlite.Table, Eq, Show)
@@ -37,23 +29,11 @@ pub struct Note {
 }
 ```
 
-## SQLite-specific features
+Struct attributes accept `strict: true` (SQLite 3.37+ `STRICT`) and `without_rowid: true` (`WITHOUT ROWID`). Combining `auto_increment: true` with `without_rowid: true` or a non-`INTEGER` primary key is rejected by the derive macro. Any `INTEGER PRIMARY KEY` on a rowid table is optional in `{T}.New`.
 
-- **Table options:** `strict: true` (SQLite 3.37+ `STRICT`) and `without_rowid: true` (`WITHOUT ROWID`). Combining `auto_increment: true` with `without_rowid: true` or a non-`INTEGER` column is refused at compile time.
-- **Auto-generated rowid keys:** any `INTEGER PRIMARY KEY` on a rowid table is optional in `{T}.New`.
-- **Upserts & `INSERT OR`:**
-  ```blood
-  let n = Note.cols()
+## SQLite-specific clauses and limits
 
-  let saved = Note.insert()
-      .values(.{ slug: "hello-sqlite", body: .Some("fast") })
-      .on_conflict_do_update(["slug"], [spatter.set_excluded(n.body)])
-      .returning_one()?
-
-  let replaced = Note.insert()
-      .or_replace()
-      .values(.{ slug: "hello-sqlite", body: .Some("updated") })
-      .returning_one()?
-  ```
-- **SQLite 3.35+ clauses:** `RETURNING`, `NULLS FIRST`/`LAST`, `UPDATE ... FROM`, inline `REFERENCES ... ON DELETE CASCADE`, and partial indexes (`spatter.sqlite.partial_index`).
-- **Dialect guards:** `FOR UPDATE`, `ILIKE`, `DISTINCT ON`, and `ON DUPLICATE KEY UPDATE` fail at compile time. `SET col = DEFAULT` and heterogeneous batch inserts requiring `VALUES (..., DEFAULT)` fail cleanly with `sql.Error.Usage`.
+- Conflict clauses support `.on_conflict_do_nothing(...)`, `.on_conflict_do_update(...)` (with `spatter.set_excluded(col)`), `.or_ignore()` (`INSERT OR IGNORE`), and `.or_replace()` (`INSERT OR REPLACE`).
+- Supports `RETURNING`, `NULLS FIRST`/`LAST`, `UPDATE ... FROM`, inline `REFERENCES ... ON DELETE CASCADE`, and partial indexes (`spatter.sqlite.partial_index`).
+- `FOR UPDATE`, `ILIKE`, `DISTINCT ON`, and `ON DUPLICATE KEY UPDATE` are not implemented on `Sqlite` and fail type-checking.
+- Because SQLite forbids `DEFAULT` in `SET` and `VALUES` clauses, `.Default` in an update patch or a heterogeneous `.values_many([...])` batch requiring `DEFAULT` returns `sql.Error.Usage`.

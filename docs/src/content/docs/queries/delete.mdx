@@ -1,27 +1,36 @@
 ---
 title: Delete
-description: Delete rows safely with unbounded-delete guards and optional RETURNING.
+description: Delete rows with unbounded-delete guards, subquery filters, and RETURNING.
 ---
 
-Start a `DELETE` with `User.delete()` or `spatter.delete(User.table())`.
+`User.delete()` (or `spatter.delete(User.table())`) builds a `DELETE FROM` statement guarded against missing `WHERE` clauses:
 
 ```blood
 let u = User.cols()
 
-// Delete and return affected row count
 let count = User.delete()
     .filter(u.id.eq(42))
     .exec()?
 
-// Delete with RETURNING (PostgreSQL & SQLite)
+// PostgreSQL & SQLite (D: SupportsReturning)
 let removed = User.delete()
     .filter(u.id.eq(42))
     .returning_opt()?
 ```
 
+## Execution methods
+
+| Method | Return type | Notes |
+|---|---|---|
+| `.exec()?` | `i64` | Affected row count (all dialects) |
+| `.returning_one()?` | `T` | Requires `SupportsReturning` (expects 1 deleted row) |
+| `.returning_opt()?` | `Option<T>` | Requires `SupportsReturning` (0 or 1 deleted row) |
+| `.returning_rows()?` | `Vec<T>` | Requires `SupportsReturning` (all deleted rows) |
+| `.returning_rows_as<R>()?` | `Vec<R>` | Decodes custom `.returning_cols([...])` into any `R: sql.Row` |
+
 ## Unbounded delete guard
 
-Just like `Update`, a `Delete` without at least one `.filter(...)` predicate fails with `sql.Error.Usage` unless `.allow_unbounded()` is called explicitly:
+A `Delete` with no `.filter(...)` clause returns `sql.Error.Usage` unless `.allow_unbounded()` is called explicitly:
 
 ```blood
 let cleared = User.delete()
@@ -32,6 +41,9 @@ let cleared = User.delete()
 ## Subquery filters
 
 ```blood
+let u = User.cols()
+let s = Session.cols()
+
 let stale_ids = spatter.select_scalar(Session.table(), s.user_id.to_expr())
     .filter(s.revoked.eq(true))
 

@@ -1,17 +1,15 @@
 ---
 title: Transactions & Execution
-description: Execute Spatter queries against sql.Db, inside transactions, or inspect rendered SQL.
+description: Run Spatter queries in transactions, inspect rendered SQL, pipeline batches, and mock tests.
 ---
 
-Every Spatter builder executes directly through Blood's `sql.Db` service and verifies at runtime that `sql.Db.dialect()` matches the builder's compile-time dialect `D` (returning `sql.Error.Usage` on mismatch).
+Every builder executes through Blood's `sql.Db` service and checks that `sql.Db.dialect()` matches the builder's dialect `D`, returning `sql.Error.Usage` on mismatch.
 
 ## Transactions
 
-Wrap Spatter calls inside Blood's `sql.tx()` + `provide { sql.InTx(tx.id()) }` block. All queries inside the scope automatically route through the active transaction and roll back on any failure:
+Wrap Spatter calls in `sql.tx()` + `provide { sql.InTx(tx.id()) }`. Queries inside the block run on the transaction connection and roll back if the block fails:
 
 ```blood
-let p = Post.cols()
-
 let post_id = sql.tx() { tx =>
     provide { sql.InTx(tx.id()) } {
         let row = Post.insert()
@@ -27,7 +25,7 @@ let post_id = sql.tx() { tx =>
 
 ## Inspecting rendered SQL (`BuiltQuery`)
 
-Call `.to_sql()?` on any builder to inspect the rendered SQL string and bound `sql.Val` parameters without executing it:
+Call `.to_sql()?` on any builder to render SQL and bound `sql.Val` parameters without executing it:
 
 ```blood
 let built = User.select()
@@ -38,20 +36,41 @@ assert built.sql == "SELECT \"users\".\"id\", \"users\".\"email\", \"users\".\"b
 assert built.params.len() == 1
 ```
 
-You can also execute a `BuiltQuery` directly via `.all<R>()`, `.one<R>()`, `.opt<R>()`, `.scalar<R>()`, `.exec()`, or `.returning_*<R>()`.
+`BuiltQuery` also exposes `.all<R>()`, `.one<R>()`, `.opt<R>()`, `.scalar<R>()`, `.exec()`, and `.returning_*<R>()` for deferred execution.
 
-## Raw SQL escape hatch
+## Pipelining with `sql.Batch`
 
-Use `spatter.raw<D, T>(sql"...")` to embed a safe Blood `sql.Query` inside any expression, or call `.to_query()` on any builder to obtain a `sql.Query` for `sql.Batch`:
+Call `.to_query()` on any `Select`, `Insert`, `Update`, or `Delete` builder to get a `sql.Query` for `sql.Batch`:
+
+```blood
+let u = User.cols()
+let mut batch = sql.Batch.with_capacity(2)
+
+let inc = batch.exec(
+    User.update()
+        .set_expr(u.views, u.views.add_i64(1))
+        .filter(u.id.eq(42))
+        .to_query(),
+)
+let fetch = batch.query_opt<User>(
+    User.select().filter(u.id.eq(42)).to_query(),
+)
+
+let res = batch.run()?
+```
+
+## Raw SQL expressions
+
+Embed a Blood `sql"..."` template inside a typed expression with `spatter.raw<D, T>`:
 
 ```blood
 let expr: spatter.Expr<spatter.pg.Pg, bool> = spatter.raw(sql"\"users\".\"views\" > ${10}")
 let users = User.select().filter(expr).all()?
 ```
 
-## Unit testing without a database
+## Unit testing with `sql.Recorder`
 
-Use Blood's `sql.Recorder` service to queue fixture rows and assert exact SQL statements in pure unit tests:
+Use Blood's `sql.Recorder` service to return fixture rows and assert exact SQL statements without a live database:
 
 ```blood
 provide { sql.Recorder(sql.Dialect.Postgres) } {

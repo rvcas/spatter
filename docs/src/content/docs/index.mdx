@@ -1,6 +1,6 @@
 ---
 title: Spatter
-description: Typed SQL query builder and schema toolkit for Blood.
+description: Typed SQL query builder for Blood.
 mode: custom
 sidebar: false
 tableOfContents: false
@@ -38,21 +38,19 @@ let active = User.select()
 
   <div slot="pg-sql">
 ```sql
--- User.insert().values(...).returning_one()
 INSERT INTO "app"."users" ("email")
 VALUES ($1)
 RETURNING "id", "email", "bio", "views"
 -- params: ["ada@acme.com"]
 
--- User.select().filter(...).order(...).first()
-SELECT "app"."users"."id",
-       "app"."users"."email",
-       "app"."users"."bio",
-       "app"."users"."views"
+SELECT "users"."id",
+       "users"."email",
+       "users"."bio",
+       "users"."views"
 FROM "app"."users"
-WHERE ("app"."users"."views" >= $1
-   AND "app"."users"."email" ILIKE $2)
-ORDER BY "app"."users"."views" DESC NULLS LAST
+WHERE ("users"."views" >= $1
+   AND "users"."email" ILIKE $2)
+ORDER BY "users"."views" DESC NULLS LAST
 LIMIT 1
 -- params: [10, "%@acme.com"]
 ```
@@ -61,99 +59,97 @@ LIMIT 1
   <div slot="mysql-blood">
 ```blood
 @derive(spatter.mysql.Table, Eq, Show)
-@spatter.mysql.Table(name: "customers", engine: "InnoDB")
-pub struct Customer {
+@spatter.mysql.Table(name: "users", engine: "InnoDB")
+pub struct User {
     @spatter.mysql.Table(pk: true, auto_increment: true)
     pub id: i64,
     @spatter.mysql.Table(unique: true)
     pub email: str,
-    pub note: Option<str>,
+    pub bio: Option<str>,
     @spatter.mysql.Table(default_sql: "0")
-    pub credits: i64,
+    pub views: i64,
 }
 
-let c = Customer.cols()
+let u = User.cols()
 
-let affected = Customer.insert()
-    .values(.{ email: "ada@shop.dev", credits: .Some(50) })
-    .on_duplicate_key_update([spatter.set(c.credits, 100)])
+let affected = User.insert()
+    .values(.{ email: "ada@acme.com" })
+    .on_duplicate_key_update([spatter.set(u.views, 1)])
     .exec()?
 
-let vip = Customer.select()
-    .filter(c.credits.gte(50))
-    .order(c.credits.desc())
+let active = User.select()
+    .filter(u.views.gte(10).and(u.email.like("%@acme.com")))
+    .order(u.views.desc())
     .first()?
 ```
   </div>
 
   <div slot="mysql-sql">
 ```sql
--- Customer.insert().values(...).on_duplicate_key_update(...)
-INSERT INTO `customers` (`email`, `credits`)
-VALUES (?, ?)
-ON DUPLICATE KEY UPDATE `credits` = ?
--- params: ["ada@shop.dev", 50, 100]
+INSERT INTO `users` (`email`)
+VALUES (?)
+ON DUPLICATE KEY UPDATE `views` = ?
+-- params: ["ada@acme.com", 1]
 
--- Customer.select().filter(...).order(...).first()
-SELECT `customers`.`id`,
-       `customers`.`email`,
-       `customers`.`note`,
-       `customers`.`credits`
-FROM `customers`
-WHERE `customers`.`credits` >= ?
-ORDER BY `customers`.`credits` DESC
+SELECT `users`.`id`,
+       `users`.`email`,
+       `users`.`bio`,
+       `users`.`views`
+FROM `users`
+WHERE (`users`.`views` >= ?
+   AND `users`.`email` LIKE ?)
+ORDER BY `users`.`views` DESC
 LIMIT 1
--- params: [50]
+-- params: [10, "%@acme.com"]
 ```
   </div>
 
   <div slot="sqlite-blood">
 ```blood
 @derive(spatter.sqlite.Table, Eq, Show)
-@spatter.sqlite.Table(name: "notes", strict: true)
-pub struct Note {
+@spatter.sqlite.Table(name: "users", strict: true)
+pub struct User {
     @spatter.sqlite.Table(pk: true, auto_increment: true)
     pub id: i64,
     @spatter.sqlite.Table(unique: true)
-    pub slug: str,
-    pub body: Option<str>,
+    pub email: str,
+    pub bio: Option<str>,
     @spatter.sqlite.Table(default_sql: "0")
-    pub pinned: bool,
+    pub views: i64,
 }
 
-let n = Note.cols()
+let u = User.cols()
 
-let saved = Note.insert()
-    .values(.{ slug: "hello-sqlite", body: .Some("fast") })
-    .on_conflict_do_update(["slug"], [spatter.set_excluded(n.body)])
+let saved = User.insert()
+    .values(.{ email: "ada@acme.com", bio: .Some("compiler") })
+    .on_conflict_do_update(["email"], [spatter.set_excluded(u.bio)])
     .returning_one()?
 
-let latest = Note.select()
-    .filter(n.pinned.eq(true))
-    .order(n.id.desc())
+let active = User.select()
+    .filter(u.views.gte(10).and(u.email.like("%@acme.com")))
+    .order(u.views.desc_nulls_last())
     .first()?
 ```
   </div>
 
   <div slot="sqlite-sql">
 ```sql
--- Note.insert().values(...).on_conflict_do_update(...).returning_one()
-INSERT INTO "notes" ("slug", "body")
+INSERT INTO "users" ("email", "bio")
 VALUES (?, ?)
-ON CONFLICT ("slug") DO UPDATE SET "body" = EXCLUDED."body"
-RETURNING "id", "slug", "body", "pinned"
--- params: ["hello-sqlite", "fast"]
+ON CONFLICT ("email") DO UPDATE SET "bio" = EXCLUDED."bio"
+RETURNING "id", "email", "bio", "views"
+-- params: ["ada@acme.com", "compiler"]
 
--- Note.select().filter(...).order(...).first()
-SELECT "notes"."id",
-       "notes"."slug",
-       "notes"."body",
-       "notes"."pinned"
-FROM "notes"
-WHERE "notes"."pinned" = ?
-ORDER BY "notes"."id" DESC
+SELECT "users"."id",
+       "users"."email",
+       "users"."bio",
+       "users"."views"
+FROM "users"
+WHERE ("users"."views" >= ?
+   AND "users"."email" LIKE ?)
+ORDER BY "users"."views" DESC NULLS LAST
 LIMIT 1
--- params: [true]
+-- params: [10, "%@acme.com"]
 ```
   </div>
 </Landing>

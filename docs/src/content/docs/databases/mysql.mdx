@@ -1,19 +1,18 @@
 ---
 title: MySQL
-description: MySQL 8.0 dialect (spatter.mysql) schema attributes, upserts, and InnoDB DDL.
+description: MySQL 8.0 dialect (spatter.mysql) attributes, InnoDB DDL, and upsert semantics.
 ---
 
-The `spatter.mysql` module provides the `spatter.mysql.Mysql` dialect marker, `@derive(spatter.mysql.Table)`, and MySQL 8.0 DDL builders.
+`spatter.mysql` defines the `spatter.mysql.Mysql` dialect marker, `@derive(spatter.mysql.Table)`, and MySQL 8.0 DDL builders.
 
-- **Quoting:** backticks (`` `customers` ``)
-- **Placeholders:** `?`
-- **Empty-row insert:** `INSERT INTO `table` () VALUES ()`
+| Property | Value |
+|---|---|
+| Identifier quoting | `` `customers` `` |
+| Bind placeholders | `?` |
+| Empty-row insert | ``INSERT INTO `t` () VALUES ()`` |
+| Driver setup | Custom `sql.Db` layer or `.to_sql()?` — see [Connecting](/getting-started/connecting/) |
 
-## Connecting
-
-Blood does not ship a first-party `sql.mysql` driver yet. Use `spatter.mysql` either through a custom `layer ...: sql.Db` returning `sql.Dialect.Mysql`, or by calling `.to_sql()?` to pass `built.sql` and `built.params` to your client (and `sql.Recorder(sql.Dialect.Mysql)` in unit tests). See [Connecting to a Database](/getting-started/connecting/) for examples.
-
-## Table definition
+## Schema attributes
 
 ```blood
 @derive(spatter.mysql.Table, Eq, Show)
@@ -29,30 +28,13 @@ pub struct Customer {
 }
 ```
 
-<Aside type="note" title="Indexed text columns">
-  MySQL cannot index unbounded `TEXT` or `LONGBLOB` columns without a key prefix. `@derive(spatter.mysql.Table)` automatically infers `VARCHAR(255)` / `VARBINARY(255)` for `str` / `Vec<u8>` fields marked `pk` or `unique`.
-</Aside>
+Struct attributes accept `engine`, `charset`, and `collation` (emitting `ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 ...`). Field attributes add `auto_increment: true`, `unsigned: true`, and `on_update_sql: "CURRENT_TIMESTAMP"`.
 
-## MySQL-specific features
+Because MySQL cannot index unbounded `TEXT` or `LONGBLOB` columns without a key prefix, `@derive(spatter.mysql.Table)` infers `VARCHAR(255)` / `VARBINARY(255)` for `str` and `Vec<u8>` fields marked `pk` or `unique`. Foreign keys declared via `references` are emitted as table-level `FOREIGN KEY (\`col\`) REFERENCES \`parent\` (\`id\`)` clauses because InnoDB ignores inline `REFERENCES`.
 
-- **Table options:** `engine`, `charset`, and `collation` on the struct header (`ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`).
-- **Column modifiers:** `auto_increment: true`, `unsigned: true`, and `on_update_sql: "CURRENT_TIMESTAMP"`.
-- **InnoDB foreign keys:** `references` emits table-level `FOREIGN KEY (`col`) REFERENCES `parent` (`id`)` constraints (required by InnoDB, which ignores inline `REFERENCES`).
-- **Upserts & `INSERT IGNORE`:**
-  ```blood
-  let c = Customer.cols()
+## MySQL-specific clauses and limits
 
-  let n = Customer.insert()
-      .values_many([
-          .{ email: "ada@shop.dev" },
-          .{ email: "grace@shop.dev", note: .Some("vip"), credits: .Some(50) },
-      ])
-      .on_duplicate_key_update([spatter.set_values(c.note), spatter.set(c.credits, 100)])
-      .exec()?
-
-  let ignored = Customer.insert()
-      .ignore()
-      .values(.{ email: "ada@shop.dev" })
-      .exec()?
-  ```
-- **Compile-time guards:** `RETURNING`, `ILIKE`, `NULLS FIRST/LAST`, `DISTINCT ON`, `ON CONFLICT`, and `UPDATE ... FROM` are rejected at compile time on `Mysql`.
+- Upserts use `.on_duplicate_key_update([...])` with `spatter.set_values(col)` (`VALUES(\`col\`)`) or `spatter.set(col, val)`.
+- `.ignore()` emits `INSERT IGNORE INTO`.
+- Row locking supports `.for_update()`, `.for_update_nowait()`, `.for_update_skip_locked()`, and `.for_share()`.
+- `RETURNING`, `ILIKE`, `NULLS FIRST`/`LAST`, `DISTINCT ON`, `ON CONFLICT`, and `UPDATE ... FROM` are not implemented on `Mysql` and fail type-checking.

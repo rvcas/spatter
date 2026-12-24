@@ -1,9 +1,9 @@
 ---
 title: Select & Filtering
-description: Query rows with typed joins, CTEs, ordering, pagination, and single-row helpers.
+description: Query rows with joins, grouping, CTEs, subqueries, ordering, and single-row helpers.
 ---
 
-Start a `SELECT` with either the table shortcut (`User.select()`) or `spatter.select(User.table())`. Both produce a `spatter.Select<D, User>` that infers the SQL dialect and decoded row type automatically.
+`User.select()` (or `spatter.select(User.table())`) returns a `spatter.Select<D, User>` bound to `User`'s dialect and row decoder:
 
 ```blood
 let u = User.cols()
@@ -17,17 +17,17 @@ let users = User.select()
     .all()?
 ```
 
-Multiple `.filter(...)` calls compose with `AND`. Use `.filter_opt(cond)` to conditionally apply an `Option<Expr<D, bool>>` without branching.
+Repeated `.filter(...)` calls combine with `AND`. Pass an `Option<Expr<D, bool>>` to `.filter_opt(...)` to skip a predicate when `.None`.
 
-## Single-row and scalar execution
+## Execution methods
 
 | Method | Return type | Behavior |
 |---|---|---|
 | `.all()?` | `Vec<T>` | Decodes all matching rows |
-| `.one()?` | `T` | Expects strictly 1 row (`NotFound` on 0, `Decode` on >1) |
-| `.opt()?` | `Option<T>` | Expects 0 or 1 row (`Decode` on >1) |
-| `.first()?` | `Option<T>` | Applies `LIMIT 1` automatically (preserves explicit `LIMIT 0`) |
-| `.scalar()?` | `T` | Decodes a single cell from `spatter.select_scalar(...)` |
+| `.one()?` | `T` | Requires 1 row (`NotFound` on 0, `Decode` on >1) |
+| `.opt()?` | `Option<T>` | Requires 0 or 1 row (`Decode` on >1) |
+| `.first()?` | `Option<T>` | Adds `LIMIT 1` unless `LIMIT 0` was set explicitly |
+| `.scalar()?` | `T` | Decodes one cell from `spatter.select_scalar(...)` |
 | `.scalar_opt()?` | `Option<T>` | Decodes an optional single cell (`.None` on 0 rows or `NULL`) |
 
 ```blood
@@ -40,7 +40,7 @@ let total: i64 = spatter.select_scalar(User.table(), spatter.count_all()).scalar
 
 ## Joins and aliases
 
-All standard join types are supported (`inner_join`, `left_join`, `right_join`, `full_join`, `cross_join`), and self-joins use `User.table_as("alias")` + `User.as_alias("alias")`:
+`Select` supports `inner_join`, `left_join`, `right_join`, `full_join`, and `cross_join`. For self-joins, create aliased handles with `User.table_as("alias")` and `User.as_alias("alias")`:
 
 ```blood
 let p = Post.cols()
@@ -55,21 +55,37 @@ let posts = Post.select()
 
 ## Grouping, CTEs, and subqueries
 
+Use `.group_by([...])` with `.having(...)` for grouped queries:
+
+```blood
+let p = Post.cols()
+let t = PostTag.cols()
+let tag_count = t.id.count()
+
+let active_tags: Vec<i64> = spatter.select_scalar(PostTag.table(), t.post_id.to_expr())
+    .group_by([t.post_id.select()])
+    .having(tag_count.gte(2))
+    .order(tag_count.desc())
+    .all_as()?
+```
+
+Attach Common Table Expressions with `.with_cte(name, query)` and filter with `.in_subquery(...)` or `.not_in_subquery(...)`:
+
 ```blood
 let popular = Post.select().filter(p.views.gte(40))
 let tagged_blood = spatter.select_scalar(PostTag.table(), t.post_id.to_expr())
     .filter(t.tag.eq("blood"))
 
-let cte_tbl = spatter.sqlite.table("popular_posts")
-let cte_id = spatter.sqlite.col<i64>("popular_posts", "id")
+let cte_tbl = spatter.pg.table("popular_posts")
+let cte_id = spatter.pg.col<i64>("popular_posts", "id")
 
-let count = spatter.select_scalar(cte_tbl, spatter.count_all())
+let count: i64 = spatter.select_scalar(cte_tbl, spatter.count_all())
     .with_cte("popular_posts", popular)
     .filter(cte_id.in_subquery(tagged_blood))
     .scalar()?
 ```
 
-## Dialect-gated clauses
+## Dialect-specific clauses
 
-- `.distinct_on([u.email.select()])` — compile-time gated to `D: SupportsDistinctOn` (PostgreSQL).
-- `.for_update()`, `.for_update_nowait()`, `.for_update_skip_locked()`, `.for_share()` — compile-time gated to `D: SupportsRowLock` (PostgreSQL, MySQL).
+- `.distinct_on([u.email.select()])` requires `D: SupportsDistinctOn` (PostgreSQL).
+- `.for_update()`, `.for_update_nowait()`, `.for_update_skip_locked()`, and `.for_share()` require `D: SupportsRowLock` (PostgreSQL, MySQL).
