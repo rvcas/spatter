@@ -17,7 +17,6 @@ const dialects = [
     placeholders: "$1, $2",
     quoting: '"ident"',
     upsert: "ON CONFLICT · RETURNING",
-    meta: '$1, $2 · "ident" · RETURNING',
     href: href("/databases/postgresql/"),
   },
   {
@@ -27,7 +26,6 @@ const dialects = [
     placeholders: "?",
     quoting: "`ident`",
     upsert: "ON DUPLICATE KEY · INSERT IGNORE",
-    meta: "? · `ident` · ON DUPLICATE KEY",
     href: href("/databases/mysql/"),
   },
   {
@@ -37,7 +35,6 @@ const dialects = [
     placeholders: "?",
     quoting: '"ident"',
     upsert: "ON CONFLICT · OR REPLACE · RETURNING",
-    meta: '? · "ident" · STRICT · RETURNING',
     href: href("/databases/sqlite/"),
   },
 ] as const;
@@ -90,7 +87,7 @@ const dialects = [
   {/* ---- Interactive Dialect Showcase ---- */}
   <section aria-label="Dialect comparison" class="mx-auto max-w-[72rem] px-4 md:px-8 pb-16 md:pb-20">
     <div data-sp-showcase class="rounded-md border border-border bg-card overflow-hidden">
-      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-muted/40 px-3 sm:px-4">
+      <div class="flex items-center border-b border-border bg-muted/40 px-3 sm:px-4">
         <div role="tablist" aria-label="SQL dialect" class="flex items-center gap-1 -mb-px">
           {dialects.map((d, i) => (
             <button
@@ -101,9 +98,6 @@ const dialects = [
               aria-controls={`sp-panel-${d.id}`}
               tabindex={i === 0 ? "0" : "-1"}
               data-sp-tab={d.id}
-              data-sp-meta={d.meta}
-              data-sp-guide={d.href}
-              data-sp-label={d.label}
               class:list={[
                 "relative px-3 py-2.5 font-mono text-xs font-medium tracking-tight transition-colors cursor-pointer border-b-2",
                 i === 0
@@ -114,18 +108,6 @@ const dialects = [
               {d.label}
             </button>
           ))}
-        </div>
-
-        <div class="hidden sm:flex items-center gap-4 font-mono text-xs text-muted-foreground">
-          <span data-sp-meta-display>{dialects[0].meta}</span>
-          <a
-            href={dialects[0].href}
-            data-sp-guide-link
-            class="inline-flex items-center gap-1 text-foreground hover:text-brand no-underline transition-colors"
-          >
-            <span data-sp-guide-label>{dialects[0].label} docs</span>
-            <Icon name="ph:arrow-right" class="w-3.5 h-3.5" />
-          </a>
         </div>
       </div>
 
@@ -275,9 +257,6 @@ const dialects = [
 
     const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-sp-tab]"));
     const panels = Array.from(root.querySelectorAll<HTMLElement>("[data-sp-panel]"));
-    const metaEl = root.querySelector<HTMLElement>("[data-sp-meta-display]");
-    const guideLink = root.querySelector<HTMLAnchorElement>("[data-sp-guide-link]");
-    const guideLabel = root.querySelector<HTMLElement>("[data-sp-guide-label]");
 
     const activate = (id: string) => {
       for (const tab of tabs) {
@@ -288,11 +267,6 @@ const dialects = [
         tab.classList.toggle("text-foreground", active);
         tab.classList.toggle("border-transparent", !active);
         tab.classList.toggle("text-muted-foreground", !active);
-        if (active) {
-          if (metaEl && tab.dataset.spMeta) metaEl.textContent = tab.dataset.spMeta;
-          if (guideLink && tab.dataset.spGuide) guideLink.href = tab.dataset.spGuide;
-          if (guideLabel && tab.dataset.spLabel) guideLabel.textContent = `${tab.dataset.spLabel} docs`;
-        }
       }
       for (const panel of panels) {
         panel.hidden = panel.dataset.spPanel !== id;
