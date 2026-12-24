@@ -1,0 +1,429 @@
+/// Unit, SQLite file end-to-end, and live PostgreSQL 17 tests for `spatter.cli`.
+namespace spatter.cli_tests
+
+@derive(spatter.sqlite.Table, Eq, Show)
+@spatter.sqlite.Table(name: "cli_users", strict: true)
+pub struct CliSqliteUserV1 {
+    @spatter.sqlite.Table(pk: true, auto_increment: true)
+    pub id: i64,
+    @spatter.sqlite.Table(unique: true)
+    pub email: str,
+    pub bio: Option<str>,
+    @spatter.sqlite.Table(default_sql: "0")
+    pub score: i64,
+}
+
+@derive(spatter.sqlite.Table, Eq, Show)
+@spatter.sqlite.Table(name: "cli_users", strict: true)
+pub struct CliSqliteUserV2 {
+    @spatter.sqlite.Table(pk: true, auto_increment: true)
+    pub id: i64,
+    @spatter.sqlite.Table(unique: true)
+    pub email: str,
+    pub bio: Option<str>,
+    @spatter.sqlite.Table(default_sql: "10")
+    pub score: i64,
+    pub role: Option<str>,
+}
+
+@derive(spatter.sqlite.Table, Eq, Show)
+@spatter.sqlite.Table(name: "cli_users", strict: true)
+pub struct CliSqliteUserV3 {
+    @spatter.sqlite.Table(pk: true, auto_increment: true)
+    pub id: i64,
+    @spatter.sqlite.Table(unique: true)
+    pub email: str,
+    @spatter.sqlite.Table(default_sql: "10")
+    pub score: i64,
+}
+
+@derive(spatter.mysql.Table, Eq, Show)
+@spatter.mysql.Table(name: "cli_items", engine: "InnoDB", charset: "utf8mb4")
+pub struct CliMysqlItem {
+    @spatter.mysql.Table(pk: true, auto_increment: true)
+    pub id: u64,
+    @spatter.mysql.Table(unique: true)
+    pub sku: str,
+}
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "cli_accounts", schema: "spatter_live_cli")
+pub struct CliPgAccountV1 {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(unique: true, col_type: "varchar(255)")
+    pub email: str,
+    @spatter.pg.Table(default_sql: "0")
+    pub score: i32,
+}
+
+@derive(spatter.pg.Table, Eq, Show)
+@spatter.pg.Table(name: "cli_accounts", schema: "spatter_live_cli")
+pub struct CliPgAccountV2 {
+    @spatter.pg.Table(pk: true, serial: true)
+    pub id: i64,
+    @spatter.pg.Table(unique: true, col_type: "varchar(320)")
+    pub email: str,
+    @spatter.pg.Table(default_sql: "5")
+    pub score: i64,
+    pub role: Option<str>,
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool from {} {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.is_empty() { return true }
+    if nb.len() > hb.len() { return false }
+    let limit = hb.len() - nb.len() + 1
+    for i in 0..limit {
+        let ok = for j in 0..nb.len() {
+            if hb[i + j] != nb[j] { break false }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "parse_db_url handles postgres, sqlite schemes, memory, bare paths, and rejects invalid URLs" {
+    assert spatter.cli.parse_db_url("postgres://u:p@localhost:5432/db")?
+        == spatter.cli.DbTarget.Postgres { url: "postgres://u:p@localhost:5432/db" }
+    assert spatter.cli.parse_db_url("postgresql://localhost/db")?
+        == spatter.cli.DbTarget.Postgres { url: "postgresql://localhost/db" }
+    assert spatter.cli.parse_db_url(":memory:")? == spatter.cli.DbTarget.SqliteMemory
+    assert spatter.cli.parse_db_url("sqlite://:memory:")? == spatter.cli.DbTarget.SqliteMemory
+    assert spatter.cli.parse_db_url("sqlite:///tmp/app.db")?
+        == spatter.cli.DbTarget.SqliteFile { path: "/tmp/app.db" }
+    assert spatter.cli.parse_db_url("sqlite://./dev.db")?
+        == spatter.cli.DbTarget.SqliteFile { path: "./dev.db" }
+    assert spatter.cli.parse_db_url("file:local.sqlite")?
+        == spatter.cli.DbTarget.SqliteFile { path: "local.sqlite" }
+    assert spatter.cli.parse_db_url("./plain.db")?
+        == spatter.cli.DbTarget.SqliteFile { path: "./plain.db" }
+
+    let bad_mysql = try {
+        let _ = spatter.cli.parse_db_url("mysql://root@localhost/app")?
+        false
+    } catch {
+        spatter.cli.CliError.UnsupportedDialect { .. } => true,
+        e => fail e,
+    }
+    assert bad_mysql
+
+    let bad_scheme = try {
+        let _ = spatter.cli.parse_db_url("http://example.com")?
+        false
+    } catch {
+        spatter.cli.CliError.InvalidUrl { .. } => true,
+        e => fail e,
+    }
+    assert bad_scheme
+}
+
+test "migration filename parsing, version padding, and slugification" {
+    assert spatter.cli.format_version(1) == "0001"
+    assert spatter.cli.format_version(42) == "0042"
+    assert spatter.cli.format_version(12345) == "12345"
+
+    assert spatter.cli.slugify_name("Add User Roles!")? == "add_user_roles"
+    assert spatter.cli.slugify_name("  init--v2  ")? == "init_v2"
+
+    assert spatter.cli.parse_migration_filename("0001_init.sql") == .Some((1i64, "init"))
+    assert spatter.cli.parse_migration_filename("0012_add_roles.sql") == .Some((12i64, "add_roles"))
+    assert spatter.cli.parse_migration_filename("readme.md") == .None
+    assert spatter.cli.parse_migration_filename("0000_zero.sql") == .None
+    assert spatter.cli.parse_migration_filename("bad.sql") == .None
+}
+
+test "CLI parses all subcommands, dialect aliases, and renders --help" {
+    let parsed_diff = cli.parse_versioned<spatter.cli.Command>(
+        "spatter",
+        "0.1.0",
+        ["diff", "--url", "dev.db", "--sql", "--allow-destructive"],
+    )?
+    assert parsed_diff == spatter.cli.Command.Diff {
+        url: "dev.db",
+        schema: "public",
+        show_sql: true,
+        allow_destructive: true,
+        no_rebuild: false,
+        no_exit_code: false,
+    }
+
+    let parsed_gen = cli.parse_versioned<spatter.cli.Command>(
+        "spatter",
+        "0.1.0",
+        ["generate", "add_roles", "--dialect", "postgresql", "--empty", "--dry-run"],
+    )?
+    assert parsed_gen == spatter.cli.Command.Generate {
+        name: "add_roles",
+        dir: "migrations",
+        url: .None,
+        dialect: .Some(spatter.cli.TargetDialect.Pg),
+        schema: "public",
+        from_empty: true,
+        dry_run: true,
+        allow_destructive: false,
+        no_rebuild: false,
+    }
+
+    // Help output lists all 5 subcommands
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let code = spatter.cli.run_args(spatter.Schema.empty(), ["--help"])
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert str_contains(out, "diff")
+        assert str_contains(out, "push")
+        assert str_contains(out, "generate")
+        assert str_contains(out, "migrate")
+        assert str_contains(out, "status")
+    }
+}
+
+test "CLI generates MySQL migration SQL offline via --dialect mysql --empty --dry-run" {
+    let mysql_schema = spatter.Schema.new([CliMysqlItem.schema()])
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        let code = spatter.cli.run_args(
+            mysql_schema,
+            ["generate", "init_items", "--dialect", "mysql", "--empty", "--dry-run"],
+        )
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert str_contains(out, "-- spatter migration 0001_init_items")
+        assert str_contains(out, "CREATE TABLE IF NOT EXISTS `cli_items`")
+        assert str_contains(out, "ENGINE=InnoDB")
+    }
+}
+
+test "live SQLite CLI workflow: shadow generate, migrate, status, diff exit codes, and push guard" {
+    let base_dir = "/tmp/spatter_cli_test_sqlite"
+    let mig_dir = base_dir.concat("/migrations")
+    let db_path = base_dir.concat("/app.db")
+
+    let s1 = spatter.Schema.new([
+        CliSqliteUserV1.schema().with_index(spatter.IndexDef {
+            name: "idx_cli_users_score",
+            table: "cli_users",
+            columns: ["score"],
+        }),
+    ])
+    let s2 = spatter.Schema.new([
+        CliSqliteUserV2.schema().with_index(spatter.IndexDef {
+            name: "idx_cli_users_role",
+            table: "cli_users",
+            columns: ["role"],
+        }),
+    ])
+    let s3 = spatter.Schema.new([CliSqliteUserV3.schema()])
+
+    provide {
+        std.sys.Clock.Fixed,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        if std.sys.Fs.exists(base_dir)? {
+            std.sys.Fs.remove_tree(base_dir)?
+        }
+        defer {
+            let _ = (try std.sys.Fs.remove_tree(base_dir)).ok()
+        }
+        std.sys.Fs.make_dir_all(base_dir)?
+
+        // 1. Generate 0001_init.sql using in-memory SQLite shadow replay (no --url!)
+        provide { std.sys.Stdio.Capture } {
+            let c1 = spatter.cli.run_args(s1, ["generate", "init", "--dialect", "sqlite", "--dir", mig_dir.clone()])
+            assert c1 == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert str_contains(out, "0001_init.sql")
+        }
+        assert std.sys.Fs.exists(mig_dir.concat("/0001_init.sql"))?
+
+        // 2. diff before migrating returns exit code 2 (drift detected)
+        provide { std.sys.Stdio.Capture } {
+            let c_drift = spatter.cli.run_args(s1, ["diff", "--url", db_path.clone(), "--sql"])
+            assert c_drift == 2u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert str_contains(out, "CREATE TABLE")
+        }
+
+        // 3. status shows 1 pending migration
+        provide { std.sys.Stdio.Capture } {
+            let c_st = spatter.cli.run_args(s1, ["status", "--url", db_path.clone(), "--dir", mig_dir.clone()])
+            assert c_st == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert str_contains(out, "[pending]  0001_init.sql")
+            assert str_contains(out, "0 applied, 1 pending.")
+        }
+
+        // 4. migrate applies 0001_init.sql via sql.migrate
+        provide { std.sys.Stdio.Capture } {
+            let c_mig = spatter.cli.run_args(s1, ["migrate", "--url", db_path.clone(), "--dir", mig_dir.clone()])
+            assert c_mig == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert str_contains(out, "Applied 1 migration(s).")
+        }
+
+        // 5. diff is now clean (exit 0)
+        provide { std.sys.Stdio.Capture } {
+            let c_clean = spatter.cli.run_args(s1, ["diff", "--url", db_path.clone()])
+            assert c_clean == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert str_contains(out, "No schema drift detected.")
+        }
+
+        // 6. Evolve to v2 and generate 0002 via shadow SQLite replay of 0001_init.sql (still no --url!)
+        provide { std.sys.Stdio.Capture } {
+            let c_gen2 = spatter.cli.run_args(s2, ["generate", "Add Role & Score", "--dialect", "sqlite", "--dir", mig_dir.clone()])
+            assert c_gen2 == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert str_contains(out, "0002_add_role_score.sql")
+        }
+        assert std.sys.Fs.exists(mig_dir.concat("/0002_add_role_score.sql"))?
+
+        // 7. Dry-run migrate lists pending without applying, then real migrate applies it
+        provide { std.sys.Stdio.Capture } {
+            let c_dry = spatter.cli.run_args(s2, ["migrate", "--url", db_path.clone(), "--dir", mig_dir.clone(), "--dry-run"])
+            assert c_dry == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert str_contains(out, "[pending] 0002_add_role_score.sql")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_mig2 = spatter.cli.run_args(s2, ["migrate", "--url", db_path.clone(), "--dir", mig_dir.clone()])
+            assert c_mig2 == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert str_contains(out, "Applied 1 migration(s).")
+        }
+
+        // 8. status reports 2 applied, 0 pending, Schema: in sync
+        provide { std.sys.Stdio.Capture } {
+            let c_st2 = spatter.cli.run_args(s2, ["status", "--url", db_path.clone(), "--dir", mig_dir])
+            assert c_st2 == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert str_contains(out, "2 applied, 0 pending.")
+            assert str_contains(out, "Schema: in sync.")
+        }
+
+        // 9. push to v3 (drops bio & role) blocked by default, succeeds with --allow-destructive
+        provide { std.sys.Stdio.Capture } {
+            let c_blocked = spatter.cli.run_args(s3, ["push", "--url", db_path.clone()])
+            assert c_blocked == 1u8
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_push = spatter.cli.run_args(s3, ["push", "--url", db_path.clone(), "--allow-destructive"])
+            assert c_push == 0u8
+        }
+        provide { std.sys.Stdio.Capture } {
+            assert spatter.cli.run_args(s3, ["diff", "--url", db_path]) == 0u8
+        }
+    }
+}
+
+test "live PostgreSQL CLI workflow: generate, push, diff, and status" {
+    let maybe_url = provide { std.sys.Env.Snapshot } {
+        std.sys.Env.var_non_empty("SPATTER_PG_URL")
+    }
+    let url = match maybe_url {
+        .Some(u) => u,
+        .None => return,
+    }
+
+    let sch = "spatter_live_cli"
+    let base_dir = "/tmp/spatter_cli_test_pg"
+    let mig_dir = base_dir.concat("/migrations")
+
+    let s1 = spatter.Schema.new([
+        CliPgAccountV1.schema().with_index(spatter.IndexDef {
+            name: "idx_cli_pg_accounts_score",
+            table: "cli_accounts",
+            columns: ["score"],
+        }),
+    ])
+    let s2 = spatter.Schema.new([
+        CliPgAccountV2.schema().with_index(spatter.IndexDef {
+            name: "idx_cli_pg_accounts_role",
+            table: "cli_accounts",
+            columns: ["role"],
+        }),
+    ])
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+    } {
+        if std.sys.Fs.exists(base_dir)? {
+            std.sys.Fs.remove_tree(base_dir)?
+        }
+        defer {
+            let _ = (try std.sys.Fs.remove_tree(base_dir)).ok()
+        }
+
+        // Start clean in isolated schema
+        let pool = sql.pg.Pool.open_url(url)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql.exec("DROP SCHEMA IF EXISTS \"spatter_live_cli\" CASCADE", [])?
+        }
+
+        // 1. push v1 creates schema + table + index
+        provide { std.sys.Stdio.Capture } {
+            let c_p1 = spatter.cli.run_args(s1, ["push", "--url", url.clone(), "--schema", sch.clone()])
+            assert c_p1 == 0u8
+        }
+
+        // 2. diff v1 is clean (exit 0)
+        provide { std.sys.Stdio.Capture } {
+            assert spatter.cli.run_args(s1, ["diff", "--url", url.clone(), "--schema", sch.clone()]) == 0u8
+        }
+
+        // 3. generate v1 -> v2 against live PG writes 0001_evolve_accounts.sql
+        provide { std.sys.Stdio.Capture } {
+            let c_gen = spatter.cli.run_args(s2, ["generate", "evolve_accounts", "--url", url.clone(), "--schema", sch.clone(), "--dir", mig_dir.clone()])
+            assert c_gen == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert str_contains(out, "0001_evolve_accounts.sql")
+        }
+
+        // 4. push v2 applies cleanly and status reports in sync
+        provide { std.sys.Stdio.Capture } {
+            assert spatter.cli.run_args(s2, ["push", "--url", url.clone(), "--schema", sch.clone()]) == 0u8
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_st = spatter.cli.run_args(s2, ["status", "--url", url, "--schema", sch, "--dir", mig_dir])
+            assert c_st == 0u8
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert str_contains(out, "Schema: in sync.")
+        }
+
+        provide { sql.pg.Pooled(pool) } {
+            let _ = sql.exec("DROP SCHEMA IF EXISTS \"spatter_live_cli\" CASCADE", [])?
+        }
+    }
+}

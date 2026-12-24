@@ -1,0 +1,320 @@
+/// Database URL parsing, dialect selection, live connection helpers, and SQLite shadow replay.
+namespace spatter.cli
+
+/// SQL dialect accepted by `--dialect` on the CLI.
+@derive(Copy, Eq, Show, cli.Value)
+pub enum TargetDialect {
+    @cli.Value(name: "pg", alias: "postgres postgresql", case_insensitive: true)
+    Pg,
+    @cli.Value(name: "sqlite", alias: "sqlite3", case_insensitive: true)
+    Sqlite,
+    @cli.Value(name: "mysql", case_insensitive: true)
+    Mysql,
+}
+
+/// Parsed live database connection target.
+@derive(Eq, Show)
+pub enum DbTarget {
+    SqliteMemory,
+    SqliteFile { path: str },
+    Postgres { url: str },
+}
+
+/// Return the SQL dialect corresponding to a live `DbTarget`.
+pub fn DbTarget.dialect(t: DbTarget) -> TargetDialect from {} {
+    match t {
+        .SqliteMemory | .SqliteFile { .. } => .Sqlite,
+        .Postgres { .. } => .Pg,
+    }
+}
+
+priv fn has_scheme(s: str) -> bool from {} {
+    let bs: [u8] = s
+    if bs.len() < 4 { return false }
+    for i in 0..bs.len() - 2 {
+        if bs[i] == ':' && bs[i + 1] == '/' && bs[i + 2] == '/' {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse a `--url` / `DATABASE_URL` string into a `DbTarget`.
+///
+/// Supports `postgres://...`, `postgresql://...`, `sqlite://:memory:`, `:memory:`,
+/// `sqlite:///abs/path.db`, `sqlite://rel/path.db`, `sqlite:path.db`, `file:path.db`,
+/// and bare SQLite file paths (e.g. `./dev.db`).
+pub fn parse_db_url(raw: str) -> DbTarget from {} fails { CliError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail CliError.InvalidUrl { detail: "URL is empty" }
+    }
+    if s.starts_with("postgres://") || s.starts_with("postgresql://") {
+        return .Postgres { url: s.clone() }
+    }
+    if s.starts_with("mysql://") {
+        fail CliError.UnsupportedDialect {
+            detail: "live MySQL connections are not yet supported; use `generate --dialect mysql --empty` to emit MySQL migration SQL",
+        }
+    }
+    if s == ":memory:" || s == "sqlite://:memory:" || s == "sqlite::memory:" {
+        return .SqliteMemory
+    }
+    if s.starts_with("sqlite:///") {
+        let rest = s[9..s.len()].clone()
+        if rest.is_empty() {
+            fail CliError.InvalidUrl { detail: "missing SQLite path after sqlite:///" }
+        }
+        return .SqliteFile { path: rest }
+    }
+    if s.starts_with("sqlite://") {
+        let rest = s[9..s.len()].clone()
+        if rest.is_empty() {
+            fail CliError.InvalidUrl { detail: "missing SQLite path after sqlite://" }
+        }
+        return .SqliteFile { path: rest }
+    }
+    if s.starts_with("sqlite:") {
+        let rest = s[7..s.len()].clone()
+        if rest.is_empty() {
+            fail CliError.InvalidUrl { detail: "missing SQLite path after sqlite:" }
+        }
+        return .SqliteFile { path: rest }
+    }
+    if s.starts_with("file:") {
+        let rest = s[5..s.len()].clone()
+        if rest.is_empty() {
+            fail CliError.InvalidUrl { detail: "missing SQLite path after file:" }
+        }
+        return .SqliteFile { path: rest }
+    }
+    if has_scheme(s) {
+        fail CliError.InvalidUrl { detail: "unsupported URL scheme in `".concat(s).concat("`") }
+    }
+    .SqliteFile { path: s.clone() }
+}
+
+/// One row from Blood's `schema_migrations` tracking table.
+@derive(sql.Row, Eq, Show)
+pub struct AppliedMigration {
+    pub version: i64,
+    pub name: str,
+    pub checksum: str,
+}
+
+/// Combined live database status: applied migrations plus live schema drift.
+@derive(Eq, Show)
+pub struct LiveStatus {
+    pub applied: Vec<AppliedMigration>,
+    pub diff: spatter.SchemaDiff,
+}
+
+/// Validate `diff` against CLI safety options and render SQL for `dialect`.
+pub fn render_diff_for_dialect(
+    dialect: TargetDialect,
+    diff: spatter.SchemaDiff,
+    opts: spatter.DiffOptions,
+) -> Vec<str> from {} fails { CliError } {
+    if !opts.allow_destructive && diff.has_destructive() {
+        fail CliError.DestructiveBlocked
+    }
+    if (dialect is .Sqlite) && !opts.allow_table_rebuild && spatter.sqlite.diff_needs_rebuild(diff) {
+        fail CliError.RebuildBlocked
+    }
+    try {
+        match dialect {
+            .Pg => spatter.pg.diff_sql(diff, opts)?,
+            .Mysql => spatter.mysql.diff_sql(diff, opts)?,
+            .Sqlite => spatter.sqlite.diff_sql(diff, opts)?,
+        }
+    } catch {
+        err => fail CliError.Sql { err },
+    }
+}
+
+priv fn load_applied_in_db() -> Vec<AppliedMigration> needs { sql.Db } fails { sql.Error } {
+    let exists_count: i64 = match sql.Db.dialect() {
+        .Sqlite => sql.scalar<i64>(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+            [],
+        )?,
+        .Postgres => sql.scalar<i64>(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'schema_migrations'",
+            [],
+        )?,
+        _ => 0,
+    }
+    if exists_count == 0 {
+        return []
+    }
+    sql.query_as<AppliedMigration>(
+        "SELECT version, name, checksum FROM schema_migrations ORDER BY version ASC",
+        [],
+    )?
+}
+
+/// Replay existing SQLite migrations into an ephemeral in-memory SQLite shadow database and
+/// introspect the resulting schema (zero-setup shadow diffing for `generate --dialect sqlite`).
+pub fn replay_sqlite_shadow(
+    migrations: [sql.Migration],
+) -> spatter.Schema needs { std.sys.Clock } fails { CliError } {
+    try {
+        provide { sql.sqlite.Memory } {
+            if !migrations.is_empty() {
+                let _ = sql.migrate(migrations)?
+            }
+            spatter.sqlite.introspect()?
+        }
+    } catch {
+        err => fail CliError.Sql { err },
+    }
+}
+
+/// Introspect a live SQLite or PostgreSQL target into a `spatter.Schema`.
+pub fn introspect_target(
+    target: DbTarget,
+    pg_schema: str,
+) -> spatter.Schema needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { CliError } {
+    try {
+        match target {
+            .SqliteMemory => provide { sql.sqlite.Memory } {
+                spatter.sqlite.introspect()?
+            },
+            .SqliteFile { path } => provide { sql.sqlite.Open(path, .{}) } {
+                spatter.sqlite.introspect()?
+            },
+            .Postgres { url } => {
+                let pool = sql.pg.Pool.open_url(url)?
+                defer pool.close()
+                provide { sql.pg.Pooled(pool) } {
+                    spatter.pg.introspect(pg_schema)?
+                }
+            },
+        }
+    } catch {
+        err => fail CliError.Sql { err },
+    }
+}
+
+/// Push `desired` schema directly to a live SQLite or PostgreSQL database.
+pub fn push_target(
+    target: DbTarget,
+    desired: spatter.Schema,
+    pg_schema: str,
+    opts: spatter.PushOptions,
+) -> spatter.PushPlan needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { CliError } {
+    let current = introspect_target(target, pg_schema)?
+    let diff = spatter.diff(current, desired)
+    let _ = render_diff_for_dialect(target.dialect(), diff, opts.to_diff_options())?
+
+    try {
+        match target {
+            .SqliteMemory => provide { sql.sqlite.Memory } {
+                spatter.sqlite.push(desired, opts)?
+            },
+            .SqliteFile { path } => provide { sql.sqlite.Open(path, .{}) } {
+                spatter.sqlite.push(desired, opts)?
+            },
+            .Postgres { url } => {
+                let pool = sql.pg.Pool.open_url(url)?
+                defer pool.close()
+                provide { sql.pg.Pooled(pool) } {
+                    spatter.pg.push(desired, pg_schema, opts)?
+                }
+            },
+        }
+    } catch {
+        err => fail CliError.Sql { err },
+    }
+}
+
+/// Apply pending `sql.Migration` values to a live SQLite or PostgreSQL database via `sql.migrate`.
+pub fn migrate_target(
+    target: DbTarget,
+    migrations: [sql.Migration],
+) -> u64 needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { CliError } {
+    try {
+        match target {
+            .SqliteMemory => provide { sql.sqlite.Memory } {
+                sql.migrate(migrations)?
+            },
+            .SqliteFile { path } => provide { sql.sqlite.Open(path, .{}) } {
+                sql.migrate(migrations)?
+            },
+            .Postgres { url } => {
+                let pool = sql.pg.Pool.open_url(url)?
+                defer pool.close()
+                provide { sql.pg.Pooled(pool) } {
+                    sql.migrate(migrations)?
+                }
+            },
+        }
+    } catch {
+        err => fail CliError.Sql { err },
+    }
+}
+
+/// Read both applied migrations and live schema drift in a single database connection.
+pub fn status_target(
+    target: DbTarget,
+    desired: spatter.Schema,
+    pg_schema: str,
+) -> LiveStatus needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { CliError } {
+    try {
+        match target {
+            .SqliteMemory => provide { sql.sqlite.Memory } {
+                let applied = load_applied_in_db()?
+                let current = spatter.sqlite.introspect()?
+                LiveStatus { applied, diff: spatter.diff(current, desired) }
+            },
+            .SqliteFile { path } => provide { sql.sqlite.Open(path, .{}) } {
+                let applied = load_applied_in_db()?
+                let current = spatter.sqlite.introspect()?
+                LiveStatus { applied, diff: spatter.diff(current, desired) }
+            },
+            .Postgres { url } => {
+                let pool = sql.pg.Pool.open_url(url)?
+                defer pool.close()
+                provide { sql.pg.Pooled(pool) } {
+                    let applied = load_applied_in_db()?
+                    let current = spatter.pg.introspect(pg_schema)?
+                    LiveStatus { applied, diff: spatter.diff(current, desired) }
+                }
+            },
+        }
+    } catch {
+        err => fail CliError.Sql { err },
+    }
+}

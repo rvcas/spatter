@@ -73,13 +73,13 @@ let cards = UserCard.select(.{
 | **MySQL** | `spatter.mysql` | Backticks, `?` placeholders, `INSERT IGNORE`, `ON DUPLICATE KEY UPDATE`, InnoDB foreign keys, `FOR UPDATE` |
 | **SQLite** | `spatter.sqlite` | SQLite 3.35+ `STRICT`, `WITHOUT ROWID`, `AUTOINCREMENT`, `RETURNING`, `ON CONFLICT`, `INSERT OR IGNORE/REPLACE` |
 
-Unsupported clauses for a dialect (such as `RETURNING` on MySQL or `FOR UPDATE` on SQLite) are rejected at compile time. See the full [capability matrix](https://spatter.rvcas.dev/databases/capabilities/).
+Unsupported clauses for a dialect (such as `RETURNING` on MySQL or `FOR UPDATE` on SQLite) are rejected at compile time. See the full [capability matrix](https://spatter.rvcas.dev/databases/capabilities/), [schema diffing & migrations](https://spatter.rvcas.dev/schema/migrations/), and the optional [`spatter.cli`](https://spatter.rvcas.dev/schema/cli/) package.
 
 ## Development
 
 ```sh
 blood check
-blood lint src/
+blood lint src/ cli/src/
 blood test
 ```
 

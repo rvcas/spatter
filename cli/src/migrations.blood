@@ -1,0 +1,313 @@
+/// Numbered SQL migration file loading, slugification, sorting, and generation
+/// (`NNNN_<name>.sql`) compatible with Blood's `sql.migrate`.
+namespace spatter.cli
+
+/// Error returned by Spatter CLI operations before formatting for stderr.
+@derive(Eq, Show)
+pub enum CliError {
+    InvalidUrl { detail: str },
+    MissingTarget { detail: str },
+    InvalidName { detail: str },
+    InvalidMigrationFile { filename: str },
+    DuplicateMigrationVersion { version: i64 },
+    UnsupportedDialect { detail: str },
+    DestructiveBlocked,
+    RebuildBlocked,
+    Io { path: str, detail: str },
+    Sql { err: sql.Error },
+}
+
+/// Format a human-readable error message for stderr output.
+pub fn CliError.message(e: CliError) -> str from {} {
+    match e {
+        .InvalidUrl { detail } => "invalid database URL: ".concat(detail),
+        .MissingTarget { detail } => detail.clone(),
+        .InvalidName { detail } => "invalid migration name: ".concat(detail),
+        .InvalidMigrationFile { filename } => "invalid migration filename `"
+            .concat(filename)
+            .concat("` (expected NNNN_name.sql)"),
+        .DuplicateMigrationVersion { version } => {
+            let out = std.text.with_capacity(48)
+            out.push("duplicate migration version ")
+            std.text.push_i64(mut out, version)
+            out
+        },
+        .UnsupportedDialect { detail } => detail.clone(),
+        .DestructiveBlocked => "refusing destructive DROP TABLE / DROP COLUMN without --allow-destructive",
+        .RebuildBlocked => "refusing SQLite table rebuild because --no-rebuild was set",
+        .Io { path, detail } => "filesystem error at `".concat(path).concat("`: ").concat(detail),
+        .Sql { err } => match err {
+            .Connection => "database connection error",
+            .Busy => "database is busy",
+            .Timeout => "database operation timed out",
+            .UniqueViolation => "unique constraint violation",
+            .ForeignKeyViolation => "foreign key constraint violation",
+            .Constraint => "constraint violation",
+            .Syntax { .. } => "SQL syntax error",
+            .NotFound => "record not found",
+            .Decode => "row decode error",
+            .Transaction => "database transaction error",
+            .MigrationMismatch { version } => {
+                let out = std.text.with_capacity(64)
+                out.push("migration checksum mismatch for version ")
+                std.text.push_i64(mut out, version)
+                out
+            },
+            .Usage => "invalid SQL or schema usage",
+            .Internal => "internal database error",
+        },
+    }
+}
+
+/// One numbered SQL migration loaded from or written to disk.
+@derive(Eq, Show)
+pub struct LoadedMigration {
+    pub version: i64,
+    pub name: str,
+    pub filename: str,
+    pub path: str,
+    pub up: str,
+    pub checksum: str,
+}
+
+/// Format a positive migration version with at least 4 zero-padded digits (`1` -> `"0001"`).
+pub fn format_version(version: i64) -> str from {} {
+    let raw = std.text.with_capacity(16)
+    std.text.push_i64(mut raw, version)
+    if raw.len() >= 4 {
+        return raw
+    }
+    let out = std.text.with_capacity(8)
+    let pad = 4 - raw.len()
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(raw)
+    out
+}
+
+/// Normalize a user-supplied migration name into a safe lowercase ASCII slug (`"Add User Roles"` -> `"add_user_roles"`).
+pub fn slugify_name(raw: str) -> str from {} fails { CliError } {
+    let bs: [u8] = raw.trim()
+    let out: Vec<u8> = Vec.with_capacity<u8>(bs.len())
+    let prev_us = true
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b >= 'a' && b <= 'z' {
+            out.push(b)
+            prev_us = false
+        } else if b >= 'A' && b <= 'Z' {
+            out.push(b + 32u8)
+            prev_us = false
+        } else if b >= '0' && b <= '9' {
+            out.push(b)
+            prev_us = false
+        } else if (b == '_' || b == '-' || b == ' ' || b == '\t') && !prev_us {
+            out.push('_')
+            prev_us = true
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1] == '_' {
+        let _ = out.pop() ?? 0u8
+    }
+    if out.is_empty() {
+        fail CliError.InvalidName { detail: "must contain at least one ASCII letter or digit" }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parse a migration filename of the form `NNNN_name.sql` into `(version, name)`.
+pub fn parse_migration_filename(filename: str) -> Option<(i64, str)> from {} {
+    if !filename.ends_with(".sql") || filename.len() <= 6 {
+        return .None
+    }
+    let stem = filename[0..filename.len() - 4]
+    let bs: [u8] = stem
+    let sep: Option<u64> = for i in 0..bs.len() {
+        if bs[i] == '_' {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(us_idx) = sep else { return .None }
+    if us_idx == 0 || us_idx + 1 >= bs.len() {
+        return .None
+    }
+    let ver: i64 = 0
+    for i in 0..us_idx {
+        let b = bs[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        ver = ver * 10 + (b - '0').to_i64()
+    }
+    if ver <= 0 {
+        return .None
+    }
+    let name = stem[us_idx + 1..stem.len()].clone()
+    if name.trim().is_empty() {
+        return .None
+    }
+    .Some((ver, name))
+}
+
+priv fn join_path(dir: str, leaf: str) -> str from {} {
+    if dir.is_empty() || dir == "." {
+        return leaf.clone()
+    }
+    if dir.ends_with("/") {
+        dir.concat(leaf)
+    } else {
+        dir.concat("/").concat(leaf)
+    }
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> from {} {
+    let bs: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(bs.len())
+    for i in 0..bs.len() {
+        out.push(bs[i])
+    }
+    out
+}
+
+/// Load and validate all numbered `.sql` migration files from `dir`, sorted ascending by version.
+/// Returns an empty list if `dir` does not exist yet.
+pub fn load_migrations_dir(dir: str) -> Vec<LoadedMigration> needs { std.sys.Fs } fails { CliError } {
+    let exists = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        std.sys.IoError { path, .. } => fail CliError.Io { path, detail: "failed to stat migrations directory" },
+    }
+    if !exists {
+        return []
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { path, .. } => fail CliError.Io { path, detail: "failed to list migrations directory" },
+    }
+
+    let loaded: Vec<LoadedMigration> = []
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if !(entry.kind is .File) || !entry.name.ends_with(".sql") {
+            continue
+        }
+        let .Some((version, name)) = parse_migration_filename(entry.name) else {
+            fail CliError.InvalidMigrationFile { filename: entry.name.clone() }
+        }
+        let path = join_path(dir, entry.name)
+        let up = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { path: p, .. } => fail CliError.Io { path: p, detail: "failed to read migration file" },
+            std.Malformed { .. } => fail CliError.Io { path: path.clone(), detail: "migration file is not valid UTF-8" },
+        }
+        let checksum = sql.Migration.checksum(up)
+        loaded.push(LoadedMigration {
+            version,
+            name,
+            filename: entry.name.clone(),
+            path,
+            up,
+            checksum,
+        })
+    }
+
+    // Insertion sort by ascending version
+    for i in 1..loaded.len() {
+        let j = i
+        while j > 0 && loaded[j - 1].version > loaded[j].version {
+            let tmp = loaded[j].clone()
+            loaded[j] = loaded[j - 1].clone()
+            loaded[j - 1] = move tmp
+            j -= 1
+        }
+    }
+
+    // Reject duplicate versions
+    for i in 1..loaded.len() {
+        if loaded[i].version == loaded[i - 1].version {
+            fail CliError.DuplicateMigrationVersion { version: loaded[i].version }
+        }
+    }
+
+    loaded
+}
+
+/// Convert loaded migration files into Blood `sql.Migration` values ready for `sql.migrate`.
+pub fn to_sql_migrations(loaded: [LoadedMigration]) -> Vec<sql.Migration> from {} {
+    let out: Vec<sql.Migration> = Vec.with_capacity<sql.Migration>(loaded.len())
+    for i in 0..loaded.len() {
+        out.push(sql.Migration {
+            version: loaded[i].version,
+            name: loaded[i].name.clone(),
+            up: loaded[i].up.clone(),
+        })
+    }
+    out
+}
+
+/// Compute the next sequential migration version (`1` if empty, otherwise `max + 1`).
+pub fn next_version(loaded: [LoadedMigration]) -> i64 from {} {
+    if loaded.is_empty() {
+        return 1
+    }
+    loaded[loaded.len() - 1].version + 1
+}
+
+/// Format SQL statements into a migration script body with a header comment.
+pub fn render_migration_script(version: i64, slug: str, stmts: [str]) -> str from {} {
+    let out = std.text.with_capacity(64 + stmts.len() * 80)
+    out.push("-- spatter migration ")
+    out.push(format_version(version))
+    out.push("_")
+    out.push(slug)
+    out.push("\n\n")
+    for i in 0..stmts.len() {
+        let s = stmts[i].trim()
+        out.push(s)
+        if !s.ends_with(";") {
+            out.push(";")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Write a new numbered migration file `<dir>/<NNNN>_<slug>.sql` to disk.
+pub fn write_migration_file(
+    dir: str,
+    version: i64,
+    raw_name: str,
+    stmts: [str],
+) -> LoadedMigration needs { std.sys.Fs } fails { CliError } {
+    let slug = slugify_name(raw_name)?
+    let ver_str = format_version(version)
+    let filename = ver_str.concat("_").concat(slug).concat(".sql")
+    let path = join_path(dir, filename)
+    let script = render_migration_script(version, slug, stmts)
+
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail CliError.Io { path: p, detail: "failed to create migrations directory" },
+    }
+    try {
+        std.sys.Fs.write(path, str_to_vec_u8(script))?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail CliError.Io { path: p, detail: "failed to write migration file" },
+    }
+
+    let checksum = sql.Migration.checksum(script)
+    LoadedMigration {
+        version,
+        name: slug,
+        filename,
+        path,
+        up: script,
+        checksum,
+    }
+}

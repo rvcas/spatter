@@ -1,0 +1,537 @@
+/// Embeddable Atlas/Drizzle-style migration and schema push CLI for Spatter (`namespace spatter.cli`).
+///
+/// Applications wire their derived Blood table structs into a 5-line entry point:
+///
+/// ```blood
+/// pub fn main() -> u8 needs { ... } {
+///     let schema = spatter.Schema.new([User.schema(), Post.schema()])
+///     spatter.cli.run(schema)
+/// }
+/// ```
+namespace spatter.cli
+
+/// Top-level CLI subcommands derived via Blood's built-in `@derive(cli.Command)`.
+@derive(cli.Command, Eq, Show)
+@cli.Command(
+    name: "spatter",
+    version: "0.1.0",
+    about: "Schema diffing, versioned SQL migrations, and live push for Blood.",
+)
+pub enum Command {
+    /// Diff live database against Blood structs (exits 0 if clean, 2 on drift).
+    @cli.Command(help: "Inspect schema diff between live database and Blood structs")
+    Diff {
+        @cli.Command(short: "u", long: "url", env: "DATABASE_URL", help: "Database URL or SQLite path (env: DATABASE_URL)")
+        url: str,
+        @cli.Command(long: "schema", default: "public", help: "PostgreSQL schema name")
+        schema: str,
+        @cli.Command(long: "sql", help: "Print rendered DDL statements")
+        show_sql: bool,
+        @cli.Command(long: "allow-destructive", help: "Allow DROP TABLE and DROP COLUMN in rendered SQL")
+        allow_destructive: bool,
+        @cli.Command(long: "no-rebuild", help: "Refuse SQLite 12-step table rebuilds")
+        no_rebuild: bool,
+        @cli.Command(long: "no-exit-code", help: "Exit 0 even when schema drift is detected")
+        no_exit_code: bool,
+    },
+
+    /// Push Blood schema changes directly to a live SQLite or PostgreSQL database.
+    @cli.Command(help: "Push Blood schema directly to a live database")
+    Push {
+        @cli.Command(short: "u", long: "url", env: "DATABASE_URL", help: "Database URL or SQLite path (env: DATABASE_URL)")
+        url: str,
+        @cli.Command(long: "schema", default: "public", help: "PostgreSQL schema name")
+        schema: str,
+        @cli.Command(long: "dry-run", help: "Print planned changes and SQL without modifying the database")
+        dry_run: bool,
+        @cli.Command(long: "allow-destructive", help: "Allow DROP TABLE and DROP COLUMN operations")
+        allow_destructive: bool,
+        @cli.Command(long: "no-rebuild", help: "Refuse SQLite 12-step table rebuilds")
+        no_rebuild: bool,
+    },
+
+    /// Generate a numbered NNNN_name.sql migration file from schema diff.
+    @cli.Command(help: "Generate a numbered NNNN_name.sql migration file")
+    Generate {
+        @cli.Command(positional: true, help: "Migration name (e.g. init, add_user_roles)")
+        name: str,
+        @cli.Command(short: "d", long: "dir", default: "migrations", help: "Migrations directory")
+        dir: str,
+        @cli.Command(short: "u", long: "url", env: "DATABASE_URL", help: "Live DB URL to diff against (optional for SQLite shadow replay or --empty)")
+        url: Option<str>,
+        @cli.Command(long: "dialect", help: "Target dialect: pg, sqlite, or mysql (inferred from --url when omitted)")
+        dialect: Option<TargetDialect>,
+        @cli.Command(long: "schema", default: "public", help: "PostgreSQL schema name")
+        schema: str,
+        @cli.Command(long: "empty", help: "Diff against an empty schema instead of live DB or shadow replay")
+        from_empty: bool,
+        @cli.Command(long: "dry-run", help: "Print generated SQL without writing a file")
+        dry_run: bool,
+        @cli.Command(long: "allow-destructive", help: "Allow DROP TABLE and DROP COLUMN in generated migration")
+        allow_destructive: bool,
+        @cli.Command(long: "no-rebuild", help: "Refuse SQLite 12-step table rebuilds")
+        no_rebuild: bool,
+    },
+
+    /// Apply pending numbered SQL migration files via Blood's sql.migrate.
+    @cli.Command(help: "Apply pending SQL migration files via sql.migrate")
+    Migrate {
+        @cli.Command(short: "u", long: "url", env: "DATABASE_URL", help: "Database URL or SQLite path (env: DATABASE_URL)")
+        url: str,
+        @cli.Command(short: "d", long: "dir", default: "migrations", help: "Migrations directory")
+        dir: str,
+        @cli.Command(long: "dry-run", help: "List pending migrations without applying them")
+        dry_run: bool,
+    },
+
+    /// Show applied vs pending migration files and live schema drift.
+    @cli.Command(help: "Show applied vs pending migrations and live schema drift")
+    Status {
+        @cli.Command(short: "u", long: "url", env: "DATABASE_URL", help: "Database URL or SQLite path (env: DATABASE_URL)")
+        url: str,
+        @cli.Command(short: "d", long: "dir", default: "migrations", help: "Migrations directory")
+        dir: str,
+        @cli.Command(long: "schema", default: "public", help: "PostgreSQL schema name")
+        schema: str,
+    },
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { CliError } {
+    try {
+        std.sys.Stdio.write_out(s.concat("\n"))?
+    } catch {
+        std.sys.IoError { path, .. } => fail CliError.Io { path, detail: "failed to write stdout" },
+    }
+}
+
+priv fn write_err_line(s: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_err_bytes("error: ".concat(s).concat("\n"))).ok()
+}
+
+priv fn u64_to_str(n: u64) -> str from {} {
+    let out = std.text.with_capacity(16)
+    std.text.push_u64(mut out, n)
+    out
+}
+
+priv fn print_summary_and_sql(
+    diff: spatter.SchemaDiff,
+    stmts: [str],
+    show_sql: bool,
+) needs { std.sys.Stdio } fails { CliError } {
+    let summary = diff.summary()
+    for i in 0..summary.len() {
+        write_line(summary[i])?
+    }
+    if show_sql && !stmts.is_empty() {
+        write_line("")?
+        for i in 0..stmts.len() {
+            let s = stmts[i].trim()
+            if s.ends_with(";") {
+                write_line(s)?
+            } else {
+                write_line(s.concat(";"))?
+            }
+        }
+    }
+}
+
+priv fn find_applied(applied: [AppliedMigration], version: i64) -> Option<AppliedMigration> from {} {
+    for i in 0..applied.len() {
+        if applied[i].version == version {
+            return .Some(applied[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn run_diff_cmd(
+    desired: spatter.Schema,
+    url: str,
+    pg_schema: str,
+    show_sql: bool,
+    allow_destructive: bool,
+    no_rebuild: bool,
+    no_exit_code: bool,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { CliError } {
+    let target = parse_db_url(url)?
+    let current = introspect_target(target, pg_schema)?
+    let diff = spatter.diff(current, desired)
+    if diff.is_empty() {
+        write_line("No schema drift detected.")?
+        return 0u8
+    }
+    let opts = spatter.DiffOptions {
+        allow_destructive,
+        allow_table_rebuild: !no_rebuild,
+    }
+    let stmts: Vec<str> = if show_sql {
+        render_diff_for_dialect(target.dialect(), diff, opts)?
+    } else {
+        []
+    }
+    print_summary_and_sql(diff, stmts.view_of(), show_sql)?
+    if no_exit_code { 0u8 } else { 2u8 }
+}
+
+priv fn run_push_cmd(
+    desired: spatter.Schema,
+    url: str,
+    pg_schema: str,
+    dry_run: bool,
+    allow_destructive: bool,
+    no_rebuild: bool,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { CliError } {
+    let target = parse_db_url(url)?
+    let opts = spatter.PushOptions {
+        allow_destructive,
+        allow_table_rebuild: !no_rebuild,
+    }
+    if dry_run {
+        let current = introspect_target(target, pg_schema)?
+        let diff = spatter.diff(current, desired)
+        if diff.is_empty() {
+            write_line("Schema is already up to date.")?
+            return 0u8
+        }
+        let stmts = render_diff_for_dialect(target.dialect(), diff, opts.to_diff_options())?
+        print_summary_and_sql(diff, stmts.view_of(), true)?
+        write_line("")?
+        write_line("Dry run: no changes applied.")?
+        return 0u8
+    }
+
+    let plan = push_target(target, desired, pg_schema, opts)?
+    if plan.is_empty() {
+        write_line("Schema is already up to date.")?
+        return 0u8
+    }
+    print_summary_and_sql(plan.diff, plan.statements.view_of(), false)?
+    write_line("Applied ".concat(u64_to_str(plan.statements.len())).concat(" statement(s)."))?
+    0u8
+}
+
+priv fn run_generate_cmd(
+    desired: spatter.Schema,
+    name: str,
+    dir: str,
+    url: Option<str>,
+    dialect_opt: Option<TargetDialect>,
+    pg_schema: str,
+    from_empty: bool,
+    dry_run: bool,
+    allow_destructive: bool,
+    no_rebuild: bool,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { CliError } {
+    let slug = slugify_name(name)?
+    let existing = load_migrations_dir(dir)?
+    let version = next_version(existing.view_of())
+
+    let (dialect, current): (TargetDialect, spatter.Schema) = if from_empty {
+        let d = match dialect_opt {
+            .Some(dt) => dt,
+            .None => match url {
+                .Some(u) => parse_db_url(u)?.dialect(),
+                .None => fail CliError.MissingTarget {
+                    detail: "specify --dialect (pg, sqlite, mysql) when using --empty without --url",
+                },
+            },
+        }
+        (d, spatter.Schema.empty())
+    } else if url is .Some(u) {
+        let target = parse_db_url(u)?
+        let td = target.dialect()
+        if dialect_opt is .Some(explicit) && explicit != td {
+            fail CliError.InvalidUrl { detail: "--dialect does not match the database URL scheme" }
+        }
+        (td, introspect_target(target, pg_schema)?)
+    } else if dialect_opt is .Some(.Sqlite) {
+        let sql_migs = to_sql_migrations(existing.view_of())
+        let shadow_schema = replay_sqlite_shadow(sql_migs.view_of())?
+        (.Sqlite, shadow_schema)
+    } else {
+        fail CliError.MissingTarget {
+            detail: "pass --url / DATABASE_URL to diff against a live database, --dialect sqlite for in-memory shadow replay, or --empty for an initial migration",
+        }
+    }
+
+    let diff = spatter.diff(current, desired)
+    if diff.is_empty() {
+        write_line("No schema changes to generate.")?
+        return 0u8
+    }
+
+    let opts = spatter.DiffOptions {
+        allow_destructive,
+        allow_table_rebuild: !no_rebuild,
+    }
+    let stmts = render_diff_for_dialect(dialect, diff, opts)?
+
+    if dry_run {
+        let script = render_migration_script(version, slug, stmts.view_of())
+        write_line(script)?
+        return 0u8
+    }
+
+    let created = write_migration_file(dir, version, slug, stmts.view_of())?
+    write_line("Created ".concat(created.path))?
+    print_summary_and_sql(diff, stmts.view_of(), false)?
+    0u8
+}
+
+priv fn run_migrate_cmd(
+    url: str,
+    dir: str,
+    dry_run: bool,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { CliError } {
+    let target = parse_db_url(url)?
+    let loaded = load_migrations_dir(dir)?
+    if loaded.is_empty() {
+        write_line("No migration files found in `".concat(dir).concat("`."))?
+        return 0u8
+    }
+
+    if dry_run {
+        let live = status_target(target, spatter.Schema.empty(), "public")?
+        let pending_count: u64 = 0
+        for i in 0..loaded.len() {
+            let m = loaded[i]
+            match find_applied(live.applied.view_of(), m.version) {
+                .Some(app) => {
+                    if app.checksum != m.checksum {
+                        fail CliError.Sql { err: sql.Error.MigrationMismatch { version: m.version } }
+                    }
+                },
+                .None => {
+                    write_line("[pending] ".concat(m.filename))?
+                    pending_count += 1
+                },
+            }
+        }
+        if pending_count == 0 {
+            write_line("All migrations are already applied.")?
+        } else {
+            write_line("Dry run: ".concat(u64_to_str(pending_count)).concat(" pending migration(s)."))?
+        }
+        return 0u8
+    }
+
+    let migs = to_sql_migrations(loaded.view_of())
+    let applied = migrate_target(target, migs.view_of())?
+    if applied == 0 {
+        write_line("All migrations are already applied.")?
+    } else {
+        write_line("Applied ".concat(u64_to_str(applied)).concat(" migration(s)."))?
+    }
+    0u8
+}
+
+priv fn run_status_cmd(
+    desired: spatter.Schema,
+    url: str,
+    dir: str,
+    pg_schema: str,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { CliError } {
+    let target = parse_db_url(url)?
+    let loaded = load_migrations_dir(dir)?
+    let live = status_target(target, desired, pg_schema)?
+
+    let has_mismatch = false
+    let applied_count: u64 = 0
+    let pending_count: u64 = 0
+
+    write_line("Migrations (".concat(dir).concat("):"))?
+    if loaded.is_empty() && live.applied.is_empty() {
+        write_line("  (none)")?
+    } else {
+        for i in 0..loaded.len() {
+            let m = loaded[i]
+            match find_applied(live.applied.view_of(), m.version) {
+                .Some(app) => {
+                    if app.checksum == m.checksum {
+                        write_line("  [applied]  ".concat(m.filename))?
+                        applied_count += 1
+                    } else {
+                        write_line("  [MISMATCH] ".concat(m.filename))?
+                        has_mismatch = true
+                    }
+                },
+                .None => {
+                    write_line("  [pending]  ".concat(m.filename))?
+                    pending_count += 1
+                },
+            }
+        }
+        // Surface any applied migrations that aren't present in `dir`
+        for i in 0..live.applied.len() {
+            let app = live.applied[i]
+            let in_dir = for j in 0..loaded.len() {
+                if loaded[j].version == app.version { break true }
+            } else {
+                false
+            }
+            if !in_dir {
+                write_line(
+                    "  [applied*] "
+                        .concat(format_version(app.version))
+                        .concat("_")
+                        .concat(app.name)
+                        .concat(" (not in local dir)"),
+                )?
+                applied_count += 1
+            }
+        }
+    }
+
+    write_line(
+        "Summary: "
+            .concat(u64_to_str(applied_count))
+            .concat(" applied, ")
+            .concat(u64_to_str(pending_count))
+            .concat(" pending."),
+    )?
+
+    write_line("")?
+    if live.diff.is_empty() {
+        write_line("Schema: in sync.")?
+    } else {
+        write_line("Schema drift:")?
+        let summary = live.diff.summary()
+        for i in 0..summary.len() {
+            write_line("  ".concat(summary[i]))?
+        }
+    }
+
+    if has_mismatch { 2u8 } else { 0u8 }
+}
+
+/// Execute a parsed `Command` against `schema`, writing output to stdout/stderr and returning an exit code.
+pub fn execute(
+    schema: spatter.Schema,
+    cmd: Command,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} {
+    try {
+        match cmd {
+            .Diff { url, schema: pg_sch, show_sql, allow_destructive, no_rebuild, no_exit_code } => {
+                run_diff_cmd(schema, url, pg_sch, show_sql, allow_destructive, no_rebuild, no_exit_code)?
+            },
+            .Push { url, schema: pg_sch, dry_run, allow_destructive, no_rebuild } => {
+                run_push_cmd(schema, url, pg_sch, dry_run, allow_destructive, no_rebuild)?
+            },
+            .Generate { name, dir, url, dialect, schema: pg_sch, from_empty, dry_run, allow_destructive, no_rebuild } => {
+                run_generate_cmd(schema, name, dir, url, dialect, pg_sch, from_empty, dry_run, allow_destructive, no_rebuild)?
+            },
+            .Migrate { url, dir, dry_run } => {
+                run_migrate_cmd(url, dir, dry_run)?
+            },
+            .Status { url, dir, schema: pg_sch } => {
+                run_status_cmd(schema, url, dir, pg_sch)?
+            },
+        }
+    } catch {
+        err => {
+            write_err_line(err.message())
+            1u8
+        },
+    }
+}
+
+/// Parse explicit argv tokens (excluding program name) and execute against `schema`.
+/// Useful for tests and embedding inside a parent CLI subcommand.
+pub fn run_args(
+    schema: spatter.Schema,
+    args: [str],
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} {
+    let owned: Vec<str> = Vec.with_capacity<str>(args.len())
+    for i in 0..args.len() {
+        owned.push(args[i].clone())
+    }
+    try {
+        let cmd = cli.parse_versioned<Command>("spatter", "0.1.0", owned)?
+        execute(schema, cmd)
+    } catch {
+        u => cli.report(move u),
+    }
+}
+
+/// Main CLI entry point reading process arguments and `DATABASE_URL` from `std.sys.Env`.
+pub fn run(
+    schema: spatter.Schema,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} {
+    cli.run_as<Command>("spatter", "0.1.0", |cmd: Command| -> u8 {
+        execute(schema, cmd)
+    })
+}

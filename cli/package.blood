@@ -1,0 +1,17 @@
+/// Embeddable Atlas/Drizzle-style migration & schema push CLI for Spatter (`namespace spatter.cli`).
+///
+/// Separate workspace package so core `spatter` stays capability-minimal (only `sql` + `.Clock`),
+/// while applications opting into the CLI pull in `sql.sqlite`, `sql.pg`, and OS capabilities.
+Package {
+    name: "spatter.cli"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "spatter", source: .Path { path: ".." }, caps: [.Clock] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+    ]
+}

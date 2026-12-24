@@ -50,6 +50,7 @@ const nimbusConfig = defineNimbusConfig({
           "schema/tables",
           "schema/ddl",
           "schema/migrations",
+          "schema/cli",
         ],
       },
       {

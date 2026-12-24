@@ -131,3 +131,8 @@ if !plan.is_empty() {
 ```
 
 For non-`public` schemas, `spatter.pg.push` runs `CREATE SCHEMA IF NOT EXISTS` inside the same transaction before applying table and index DDL.
+
+## CLI workflow
+
+To run `diff`, `push`, `generate`, `migrate`, and `status` from the command line against `DATABASE_URL` and a `migrations/` directory, see the optional [Migration CLI](/schema/cli/) package (`spatter.cli`).
+

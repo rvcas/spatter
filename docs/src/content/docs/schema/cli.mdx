@@ -1,0 +1,123 @@
+---
+title: Migration CLI
+description: Embed an Atlas/Drizzle-style migration and schema push CLI into your Blood project using spatter.cli.
+---
+
+`spatter.cli` is an optional workspace package built on Blood's `@derive(cli.Command)`. Keeping it separate from core `spatter` preserves `spatter`'s minimal capability footprint (`sql` + `.Clock`), while giving your app a full `diff`, `push`, `generate`, `migrate`, and `status` CLI driven directly by your derived Blood table structs.
+
+## Install
+
+Add the `cli` package from the Spatter repository:
+
+```sh
+blood pkg add github:rvcas/spatter --branch main --path cli --name spatter.cli --caps Clock,Env,Fs,Net,Random,Stdio
+blood pkg lock
+```
+
+## Wire your schema
+
+Create a small entry point (for example `src/db_cli.blood`) that passes your `spatter.Schema` to `spatter.cli.run`:
+
+```blood
+namespace app.db_cli
+
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} {
+    let schema = spatter.Schema.new([
+        User.schema().with_index(spatter.IndexDef {
+            name: "idx_users_email",
+            table: "users",
+            columns: ["email"],
+            unique: true,
+        }),
+        Post.schema(),
+    ])
+    spatter.cli.run(schema)
+}
+```
+
+Run it directly during development with `blood run`, or compile a standalone migration binary for production deploys:
+
+```sh
+blood run app.db_cli.main -- status --url "$DATABASE_URL"
+blood build app.db_cli.main -o ./db-migrate
+```
+
+Every live command reads `--url` (or falls back to `DATABASE_URL`). Supported URLs:
+
+- PostgreSQL: `postgres://...` or `postgresql://...`
+- SQLite: `sqlite:///abs/path.db`, `sqlite://./dev.db`, `file:dev.db`, `./dev.db`, or `:memory:`
+
+## Commands
+
+### `diff`
+
+Introspects the live database and diffs it against your Blood structs without modifying anything:
+
+```sh
+./db-migrate diff --url "$DATABASE_URL" --sql
+```
+
+- Exits `0` when the database matches your structs.
+- Exits `2` when drift is detected (useful as a CI gate; pass `--no-exit-code` to always exit `0`).
+- Pass `--schema app` for non-`public` PostgreSQL schemas.
+
+### `push`
+
+Applies schema changes directly to a live SQLite or PostgreSQL database inside a transaction:
+
+```sh
+./db-migrate push --url "$DATABASE_URL" --dry-run
+./db-migrate push --url "$DATABASE_URL"
+./db-migrate push --url "$DATABASE_URL" --allow-destructive
+```
+
+- Refuses `DROP TABLE` and `DROP COLUMN` (exit `1`) unless `--allow-destructive` is passed.
+- On SQLite, automatically runs a 12-step table rebuild when column types, nullability, or defaults change (pass `--no-rebuild` to refuse rebuilds).
+
+### `generate`
+
+Writes the next numbered SQL migration file (`NNNN_<slug>.sql`) into `--dir` (default `migrations`):
+
+```sh
+# SQLite: replays existing migrations/*.sql in an in-memory shadow DB (no --url needed)
+./db-migrate generate add_user_roles --dialect sqlite --dir migrations
+
+# PostgreSQL: diffs against a live dev/target database
+./db-migrate generate add_user_roles --url "$DATABASE_URL" --schema app --dir migrations
+
+# Initial migration from an empty schema (works for pg, sqlite, and mysql)
+./db-migrate generate init --dialect mysql --empty --dir migrations
+```
+
+Pass `--dry-run` to print the generated migration script to stdout without writing a file.
+
+### `migrate`
+
+Applies all pending `NNNN_*.sql` files from `--dir` in version order via Blood's `sql.migrate` (tracking SHA-256 checksums in `schema_migrations`):
+
+```sh
+./db-migrate migrate --url "$DATABASE_URL" --dir migrations --dry-run
+./db-migrate migrate --url "$DATABASE_URL" --dir migrations
+```
+
+### `status`
+
+Reports applied vs pending migration files (flagging any SHA-256 checksum mismatches with exit `2`) alongside live schema drift:
+
+```sh
+./db-migrate status --url "$DATABASE_URL" --dir migrations --schema app
+```
+
+## Embedding in tests or a parent CLI
+
+Use `spatter.cli.run_args(schema, args)` to invoke the CLI with an explicit argument slice (works with `std.sys.Stdio.Capture` in tests or when mounted as a subcommand on your main application binary), or call `spatter.cli.execute(schema, cmd)` directly with a parsed `spatter.cli.Command`.

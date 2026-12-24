@@ -1,0 +1,11 @@
+/// Spatter workspace grouping the core `spatter` query builder and the optional `spatter.cli`
+/// migration/push runner package.
+Workspace {
+    members: [".", "cli"]
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] },
+        Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] },
+        Grant { via: ["sql.pg", "tls"], caps: [.Fs] },
+        Grant { via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] },
+    ]
+}
